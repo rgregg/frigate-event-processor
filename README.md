@@ -2,235 +2,165 @@
 
 ![Python Tests](https://github.com/rgregg/frigate-event-processor/actions/workflows/python-tests.yml/badge.svg)
 
-Frigate Event Processor (FEP) works with [Frigate](https://frigate.video) to monitor camera events and
-use rules to filter detections that are then provided to an alerting system via MQTT.
+A notification engine for [Frigate](https://frigate.video) 0.18. It listens to
+`frigate/reviews` and `frigate/events` over MQTT and sends **one good push per
+real-world event**: the right picture plus an AI description, delivered through
+Home Assistant (`ticker.notify` by default). It replaces the "Frigate: Mobile
+Alert Notifications" HA automation.
 
-## Features
+- One alert per event. A person is pushed immediately, then replaced silently
+  (iOS `interruption-level: passive`) with the better picture and AI text.
+  Other labels wait briefly (configurable) and send a single push.
+- Right picture. The image is the tracked object that matches the trigger
+  label, preferring new (not parked or already-notified) objects, then the most
+  recently started one. Frigate's `detections` list is not in time order, so
+  `detections[-1]` is never used.
+- Duplicates removed by identity, not timers: updates of one review, the same
+  tracked object in a later review, overlapping reviews across grouped
+  cameras, and a parked car or bike that Frigate drops and re-tracks. It alerts
+  again when a parked object actually moves away.
+- LLM only for pushes that are actually sent: never while paused, silenced,
+  throttled, deduplicated or in log-only shadow mode.
+- Per-label behaviour (notify, severity, priority, wait, AI, prompt, safety
+  nets) is config-driven, so detection-level labels can be turned on later
+  without code changes.
+- Shadow mode logs every decision (and optionally pushes to a test device) so
+  it can run alongside the HA automation.
 
-- Per-camera filtering by label, required/ignored zones, minimum/maximum duration, and media availability
-- Camera/label/group cooldown timers to prevent duplicate alerts from overlapping views
-- MQTT alerts ready for Home Assistant automations plus optional event tracking sensors
-- Optional AI-generated descriptions using Google Gemini or local Ollama models
-- Lightweight deployment with Docker or Python and automated CI for tests + Docker images
+## How it decides
 
-### Filtering criteria
+```
+frigate/events ─► tracked-object store ─► parked-spot memory
+frigate/reviews ─► incident per camera group ─► trigger label (highest priority)
+                                             │
+            gates: paused? silenced? duplicate / parked? debounce? throttle?
+                                             │
+           person (wait 0): push now ──► passive update (better image + AI text)
+           others (wait N): settle ≤ N s (or review end) ─► AI text ─► single push
+```
 
-- Camera
-- Label
-- Zone (required or ignored zones)
-- Minimum event duration (filter out events that last less than X seconds)
-- Maximum event duration (filter out events which started more than X seconds ago)
-- Snapshot or Video
-- Camera groups to avoid duplicate alerts when views overlap
+- **Severity.** Each label has `min_severity` (default `alert`), so
+  detection-severity reviews stay silent. Per-camera label filtering stays in
+  Frigate's `review.alerts.labels`. A review that Frigate upgrades from
+  detection to alert triggers when it is upgraded.
+- **Escalation.** An incident runs once per priority level. A person (priority
+  100) appearing in a car incident (50) pushes again, interrupting with the
+  same tag, even if the car was suppressed. More cars do not.
+- **Groups.** `carport`, `porch` and `yard` (see config). Ungrouped cameras key
+  by camera name. The key is used for merging, `SILENCE_<key>` and the
+  throttle.
+- **Recognised objects.** Frigate reports a recognised face as
+  `person-verified`. It counts as `person`, and the title uses the name
+  (`Ryan on Front Steps`).
 
-You can also easily implement a cooldown feature for a camera, label, or a group of cameras so a
-single person walking through overlapping views will only trigger one notification.
+## Notification format (same as the HA automation)
 
-## Quick Start
+| field | value |
+|---|---|
+| title | sub-labels if any, else objects: `Car, Person on Carport` |
+| message | AI text, else `<Objects> detected on <Camera> in <Zones>.` |
+| `data.tag` | `frigate-<review_id>`, fixed for the whole incident |
+| `data.url` / `clickAction` | `https://frigate.dibbleapps.com/review?id=<review_id>` |
+| `data.image` | `https://ha.dibbleapps.com/api/frigate/notifications/<object_id>/snapshot.jpg?cb=<ts>` (`review_preview.gif` if no object is known yet) |
+| `data.when` | review start time |
+| actions | `SILENCE_<key>` "Silence <Group> (30m)", `URI` "View in Frigate" |
+| category | `Frigate` |
+| updates | `data.push.interruption-level: passive` |
+| throttle notice | `<Group> alerts throttled`, tag `frigate-throttle-<key>` |
 
-1. Copy `config_example.yaml` to `config.yaml` and update the `mqtt` and `frigate` blocks.
-2. Customize the `alerts`, `alert_rules`, and `groups` sections for your cameras.
-3. Run FEP:
+## Pause and silence
+
+The engine reads both from Home Assistant at decision time, again before the
+LLM call, and again before each send:
+
+- `input_boolean.camerapushnotifications` must be `on`. The existing "Camera
+  Alerts: Snooze Timer" automation keeps handling auto-resume.
+- `sensor.frigate_silenced_cameras` attribute `until` = `{key: epoch}`. The
+  existing "Handle Silence Notification Action" automation keeps turning the
+  `SILENCE_<key>` button into that sensor. The engine does not take over the
+  action, so silence keeps working the same during shadow mode and after
+  cut-over.
+
+## Running
 
 ```bash
-# Local Python
-python3 -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
-PYTHONPATH=./src CONFIG_FILE=./config.yaml python -m frigate_event_processor.main
-
-# Or Docker Compose (see below for full service definition)
-docker compose up -d event-processor
+cp config.example.yaml config.yaml          # edit; secrets via ${ENV}
+docker build -t frigate-event-processor .
+docker run --rm -e MQTT_PASSWORD=... -e HA_TOKEN=... -e OPENROUTER_KEY=... \
+  -v $PWD/config.yaml:/config/config.yaml:ro -v $PWD/data:/data \
+  frigate-event-processor
 ```
 
-4. Add the Home Assistant automation (below) to receive notifications.
+See `docker-compose.example.yml` for a Komodo stack entry next to Frigate.
+The health endpoint is `GET :8080/` and returns 200 once MQTT is connected.
 
-## Configuration Overview
+### Shadow mode (default)
 
-- **`mqtt`**: connection info, incoming `listen_topic`, and outgoing `alert_topic`.
-- **`frigate`**: host + protocol for snapshot/clip URLs.
-- **`alerts`**: per-camera rules (labels, enabled flag, zone require/ignore lists).
-- **`alert_rules`**: global min/max durations, `snapshot`/`video` requirements, and cooldown timers (`camera`, `label`, `group`).
-- **`groups`**: cameras that overlap and should share a cooldown.
-- **`event_tracking`**: optional MQTT sensors/Home Assistant discovery config.
-- **`ai`**: enable Gemini/Ollama processors for descriptive push notifications.
-- **`logging`**: log level, file path, and MQTT debug options.
+`shadow.enabled: true` sends nothing to `ticker.notify`. Every decision is
+logged and appended to `/data/decisions.jsonl`
+(`{"action": "push|update|suppress", "reason": ..., "title": ..., "image": ...}`).
+Set `shadow.test_service: notify.mobile_app_<test_phone>` to also deliver
+the shadow pushes to a test device. The LLM runs only when such a target is
+set. Flip `shadow.enabled: false` (and disable the HA automation) to cut over.
 
-## Example Configuration File
-
-```yaml
-mqtt:
-  host: mqtt-server.lan
-  port: 1883
-  listen_topic: frigate/events
-  alert_topic: alerts/camera_system
-
-frigate:
-  host: frigate-server.lan
-  port: 5000
-  ssl: false
-
-alerts:
-  - camera: yard
-    enabled: true
-    labels:
-      - person
-  - camera: front_door
-    labels:
-      - car
-      - person
-      - package
-    zones:
-      ignore:
-        - zone: street
-          labels: ["car"]  # ignore the label car in the parked_cars zone
-
-  - camera: backyard
-    labels:
-      - person
-    require:
-      - zone: steps
-        labels: ["*"]
-
-alert_rules:
-  # Minimum duration of time an event is active before a notification is fired, 0 to disable
-  # Note this will delay processing of all alert notifications for at least this duration of
-  # time to make sure the event doesn't end first. Recommend to keep this to a low value to
-  # ensure timely delivery of alerts
-  min_event_duration: 1.1s
-  
-  # maximum time since the event was created that will still generate an alert (this can be used
-  # to prevent alerts for parked cars and other items that are detected for a long time)
-  max_event_duration: 1m
-
-  # Require that a snapshot is avaialble before a notificaiton is fired
-  snapshot: false
-
-  # Require that a video is avaialble before a notification is fired
-  video: false
-
-  cooldown:
-    # Amount of time that must elapse before a notification is fired again for the same camera
-    camera: 0s  # 30s or 5m or 1h
-
-    # Amount of time that must elapse before a notification is fired again for the same label on a camera
-    label: 1m
-
-# Define camera groups where cameras overlap and share a cooldown timer
-groups:
-  porch:
-    - front_door
-    - front_steps
-  yard:
-    - yard
-    - backyard
-
-object_tracking:
-  # enable tracking location of labels on video frames to identify stationary objects and supress alerts
-  enabled: true
-
-logging:
-  level: INFO
-  path: "./logs/frigate-processor.log"
-  max-keep: 10
-```
-
-## Testing & Development
+### Replay a capture
 
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
-pip install pytest
-python -m pytest
+mosquitto_sub -h mqtt.lan -u frigate -P ... -v -F "%U %t %p" \
+  -t frigate/reviews -t frigate/events > capture.log
+PYTHONPATH=src python -m frigate_event_processor --config config.yaml --replay capture.log
 ```
 
-GitHub Actions automatically runs the pytest suite on every push or pull request to `main` and `dev`.
-A second workflow builds/pushes the Docker image after the tests succeed.
+This prints every decision on a virtual clock. Nothing is sent and the LLM is
+not called.
 
-## Running with Docker Compose
+## Configuration
 
-The easiest way to run FEP is to add it to your Docker Compose environment where you are already
-running Frigate and MQTT:
+All options are in [`config.example.yaml`](config.example.yaml), with
+defaults. Per-label fields:
 
-```yaml
-services:
-  frigate:
-    # your frigate configuration here
-  event-processor:
-    container_name: frigate-event-processor
-    image: rgregg/frigate-event-processor:main
-    restart: unless-stopped
-    volumes:
-      - ./fep/logs:/app/logs
-      - ./fep/config.yaml:/app/config.yaml:ro
-    depends_on:
-      - frigate
-```
+| field | default | meaning |
+|---|---|---|
+| `notify` | true | label may trigger a push |
+| `min_severity` | alert | `alert` or `detection` |
+| `priority` | 10 | person 100, package/carriers 80, car 50, bicycle 40 |
+| `wait_seconds` | 10 | 0 = push now and update silently; >0 = settle, then one push |
+| `update_delay_seconds` | 6 | delay of the silent update (immediate mode) |
+| `ai` / `prompt` | true / Frigate's prompts | AI description and its prompt (`{label}`, `{camera}`) |
+| `debounce_seconds` | 0 | optional per-group-per-label safety net |
+| `throttle` | true | counts toward `throttle.max_per_hour` (person: false) |
+| `stationary_dedupe` | true | ignore a re-tracked object in a known parked spot (person: false) |
+| `realert_on_move` | true | alert again when a notified object leaves its spot (person: false) |
+| `require_movement` | false | ignore objects stationary where first seen (car, bicycle: true) |
 
-FEP is light weight and only requires access to your MQTT server - you can run it on any box that
-has access to MQTT.
-
-
-## Home Assistant Notifications
-You can use FEP with Home Assistant to push notifications to your mobile device using an automation
-assoicated with the MQTT topic that FEP publishes on. Here is an example automation YAML:
-
-```yaml
-alias: Frigate - Deliver Processed Events
-description: Send mobile notifications when Frigate detects something
-triggers:
-  - alias: When a Frigate event has been received
-    topic: alerts/camera_system/alert
-    variables:
-      event: "{{ trigger.payload_json }}"
-      camera: "{{ trigger.payload_json['camera'] }}"
-      id: "{{ trigger.payload_json['id'] }}"
-      message: "{{ trigger.payload_json['message'] }}"
-    trigger: mqtt
-conditions: []
-actions:
-  - alias: Send mobile notification
-    choose:
-      - conditions:
-          - alias: If the event has a snapshot
-            condition: template
-            value_template: "{{ event.image != none }}"
-        sequence:
-          - alias: Send notification with an image
-            data:
-              title: Home Assistant
-              message: "{{ message }}"
-              data:
-                url: /dashboard-cameras/{{ camera }}
-                clickAction: /dashboard-cameras/{{ camera }}
-                image: /api/frigate/notifications/{{ id }}/snapshot.jpg
-                group: frigate-{{ camera }}
-                tag: "{{ id }}"
-            enabled: true
-            action: notify.mobile_phone
-        alias: Send notification with a picture
-      - conditions: []
-        sequence:
-          - alias: Send notification without an image
-            data:
-              title: Home Assistant
-              message: "{{ message }}"
-              data:
-                url: /dashboard-cameras/{{ camera }}
-                clickAction: /dashboard-cameras/{{ camera }}
-                group: frigate-{{ camera }}
-                tag: "{{ id }}"
-            enabled: true
-            action: notify.mobile_phone
-        alias: Send notification without a picture
-mode: parallel
-max: 10
+## Code layout
 
 ```
+src/frigate_event_processor/
+  core/        portable logic, stdlib + asyncio only (future HA integration)
+    engine.py        incidents, gates, push/update flow
+    dedupe.py        notified objects + parked spots (IoU)
+    limits.py        debounce, rolling hourly throttle
+    notification.py  image choice, title/message/Ticker payload
+    prompts.py       LLM prompt + clean-up
+    config.py        groups, label rules, defaults
+    ports.py         interfaces the engine needs (HomeState, Notifier, Frigate, Describer, Clock)
+  adapters/    I/O shell: HA REST, Frigate API, OpenAI-compatible LLM, persistence
+  settings.py  YAML + ${ENV} settings
+  __main__.py  MQTT loop, health endpoint, --check, --replay
+```
 
-## Contributing & Support
+To port to a Home Assistant integration, implement the four ports with HA's
+state machine, service calls and aiohttp session, and feed the MQTT payloads
+from HA's MQTT integration into `NotificationEngine.handle_review_payload` and
+`handle_event_payload`.
 
-Issues and pull requests are welcome! Feel free to open a ticket for feature requests or bugs. If you
-extend the configuration (new AI engines, MQTT integrations, etc.), please add or update tests so the
-GitHub Actions suite stays green. For questions, start a GitHub Discussion or file an issue.
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The payload fixtures in `tests/helpers.py` mirror Frigate 0.18.3's
+`ReviewSegment.get_data()` and `TrackedObject.to_dict()`.

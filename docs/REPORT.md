@@ -1,0 +1,177 @@
+# Frigate notification engine: design report
+
+Branch built from `dev`, the newest branch (Jan 2026, which already
+contains `main`). The old event-based processor (rules → MQTT alert topic,
+Gemini/Ollama vision) is replaced. Its model is `frigate/events` + its own
+alert topic, while this rebuild is `frigate/reviews` + Ticker. The
+`migrate-to-detections` / `groups` / `refactor-mqtt` branches only contributed
+the idea of reviews and camera groups, both of which are in the new design.
+
+## Design
+
+- **Core vs shell.** `core/` is the portable part: incident tracking, rules,
+  dedupe, throttle, notification payloads and the LLM prompt. It uses only
+  stdlib + asyncio and talks to the world through four small ports
+  (`HomeState`, `Notifier`, `Frigate`, `Describer`) plus a `Clock`.
+  `adapters/` and `__main__.py` are the Docker shell: aiomqtt, httpx, YAML.
+  A Home Assistant integration would replace only the shell.
+- **Incidents.** One per camera group (or ungrouped camera). Reviews in the
+  same group that start while one is open, or within `merge_window_seconds`
+  (30 s) after it ended, join it. An incident stops absorbing reviews 5 min
+  after its first push, so a busy group cannot hide a new event forever. All
+  pushes of an incident share one tag, `frigate-<first pushed review id>`.
+- **Trigger label.** The trigger label is the highest `priority` label that
+  may notify at the review's severity. Each priority level is decided once per
+  incident: a person joining a car incident escalates it, and more cars do
+  not.
+- **Gates** (in order): paused → silenced → dedupe → debounce → throttle. The
+  LLM call comes after the gates and only if the notifier delivers. Pause and
+  silence are re-checked before the LLM call and before every send.
+- **Dedupe by identity.** The engine also consumes `frigate/events`. That
+  topic carries `stationary`, `box`, `position_changes`, `sub_label` and zones
+  for every tracked object, which the review API does not expose. Rules:
+  - an object already pushed is a duplicate (same tracked object in a later
+    review) unless it moved away from where it was, or where it parked
+    (`realert_on_move`, off for person);
+  - a new object whose first box lands in a parked spot that was occupied
+    before it started (IoU ≥ 0.5) and that has not left it is the same parked
+    thing, re-tracked (`stationary_dedupe`, off for person);
+  - car and bicycle are also ignored when they are stationary where Frigate
+    first saw them (`require_movement`). This covers the first re-track after
+    a restart with no spot memory. Packages are exempt because they are first
+    seen where they were put down;
+  - a dedupe-suppressed incident wakes up if one of its objects then moves:
+    that is a departure.
+- **Image.** The image is the per-object `snapshot.jpg` via HA's Frigate
+  notification proxy. The object is chosen as: matches the trigger label →
+  judged novel → has a snapshot → newest `start_time` → best score. With no
+  object known yet the image is `review_preview.gif`. Objects missing from the
+  MQTT store are looked up via `GET /api/events/<id>`.
+- **Persistence.** The state file (`/data/state.json`, saved every 30 s and on
+  shutdown) holds parked spots, notified objects and reviews, debounce times
+  and throttle windows. A restart therefore does not re-push a review or
+  forget a parked car.
+
+## LLM choice: engine-owned call, not Frigate's genai
+
+The engine calls OpenRouter itself (OpenAI-compatible
+`/chat/completions`, `openai/gpt-5-mini`, `reasoning.effort: minimal`) with the
+object's cropped snapshot from Frigate's API, reusing the prompts from
+`frigate.yml`. Reasons:
+
+1. **Cost rule is enforceable.** The call happens only after the gates pass
+   and right before a send. Frigate's genai runs on its own triggers
+   (`tracked_object_end`, `after_significant_updates: 3`) for every object,
+   paused or not.
+2. **Timing.** The non-person push waits at most `max_delay_seconds` (30 s)
+   including the call. Frigate's description arrives at object end, often
+   after the review ended. The HA automation polled for it for 2 minutes and
+   timed out on cars.
+3. **Right object.** The text describes the same object as the picture. The
+   HA automation polled `detections[-1]`, which is often a parked car.
+4. The regenerate API (`POST /api/events/<id>/description/regenerate`) would
+   still need `objects.genai.enabled` per camera, is asynchronous (poll for
+   the result), and writes descriptions into Frigate's search index, which
+   Ryan does not use.
+
+Frigate changes to make at cut-over (not done; Ryan approves):
+`objects.genai.enabled: false` and `review.genai.enabled: false`. The
+`genai` provider block can stay for chat. `semantic_search` could also be
+turned off if Explore search really is unused.
+
+## What is ported from the HA automation
+
+| HA rule | engine |
+|---|---|
+| `frigate/reviews`, severity == alert only | `min_severity: alert` per label (default for all) |
+| fire on new alert | yes; also on detection→alert upgrade (HA missed it) |
+| fire when a person is newly added to an alert | generalised: any higher-priority label escalates, person included |
+| camera groups carport/porch/yard; ungrouped key = camera | `engine.groups`, same lists |
+| global pause `input_boolean.camerapushnotifications` | read from HA, must be `on` |
+| silence button `SILENCE_<key>` → `sensor.frigate_silenced_cameras.until` | read from HA; the HA silence automation stays |
+| title sub-labels else objects `on <Camera>`; message with zones | same format |
+| tag `frigate-<review_id>`, url/clickAction, actions, category Frigate, `when` | same |
+| Ticker delivery; images via HA notification proxy | same (`ticker.notify`, `/api/frigate/notifications/...`) |
+| throttle notice once per overflow, person exempt | same, as a safety net |
+| person 60 s cooldown / non-person 10 min cooldown / 8 per hour | replaced (see below) |
+
+## What changed or is new
+
+- **One push per event.** Person: one alerting push, then one passive update
+  (better image + AI text). Other labels: a single push after ≤ 10–12 s of
+  settling plus the AI call, capped at 30 s.
+- **Correct image and text object**, never `detections[-1]`.
+- **Dedupe by identity** instead of the 10-min non-person cooldown and the
+  60 s person cooldown. Debounce exists per label (`debounce_seconds`) but
+  defaults to 0.
+- **Throttle kept as a safety net:** rolling hour per group, default **20**
+  (HA used 8), person exempt, one notice.
+- **AI for every label, car included.** Car was excluded from Frigate genai
+  for cost. With one call per push actually sent, that reason goes away.
+- **`person-verified` handled.** Frigate 0.18 reports recognised faces as
+  `person-verified`. The HA check `'person' in objects` misses those, so a
+  recognised person never triggered the "person added" path and was treated as
+  non-person (10-min cooldown, throttle). The engine normalises the label.
+- **Merged cross-camera alerts** in a group (one tag), plus shadow mode with a
+  JSONL decision log and `--replay` of MQTT captures.
+
+## Default label behaviour (matches today's Frigate alert labels)
+
+| label | priority | mode | AI | dedupe |
+|---|---|---|---|---|
+| person | 100 | immediate + passive update after 6 s | yes | same tracked object only; throttle-exempt |
+| package, amazon, ups, usps, fedex, dhl | 80 | wait 10 s, single push | yes | same object / parked spot; may be first seen stationary |
+| car | 50 | wait 12 s, single push | yes | parked-spot + must have moved; re-alert on departure |
+| bicycle | 40 | wait 10 s | yes | like car |
+| anything else (`*`) | 10 | wait 10 s | yes | parked spot |
+
+Everything notifies only at `alert` severity, so the animals and other
+detection-level labels stay silent. Enable one with e.g.
+`deer: {min_severity: detection}`.
+
+## Shadow mode
+
+1. Deploy with `shadow.enabled: true` (the default) next to Frigate. The
+   HA automation keeps notifying as today.
+2. Compare `/data/decisions.jsonl` with HA's `FRIGATE_NOTIF` system-log
+   lines. For each review the log shows push, update or suppress, with the
+   reason, title, message and image URL.
+3. Optional: set `shadow.test_service: notify.mobile_app_<test device>` to get
+   the shadow pushes, with AI text, on a test phone.
+4. Cut-over (separate approval): disable HA automation `2026033001`, keep the
+   silence and snooze automations, set `shadow.enabled: false`, turn off
+   Frigate genai.
+
+## Testing
+
+`pytest` runs 46 tests. Engine scenarios on Frigate 0.18.3-shaped payloads
+cover every rule above: silence, pause, mid-wait pause, re-decision after unpause, groups, merge, a new car joining a parked-car incident,
+escalation, parked re-track, departure, throttle notice and roll, debounce,
+detection-level opt-in, shadow without LLM, LLM failure, restart state and
+the API fallback. There are also adapter tests on httpx mock transports and a
+replay test. CI runs pytest and a Docker build that validates the example
+config.
+
+Payload shapes were taken from the Frigate v0.18.3 source
+(`frigate/review/maintainer.py`, `frigate/track/tracked_object.py`). A live
+read-only capture was requested through asb but had not been approved when
+this was written; once one exists, `--replay` runs it end to end.
+
+## Open questions for Ryan
+
+1. **HA token for the engine.** It needs a long-lived HA token at runtime
+   (states read + `ticker.notify`). A dedicated HA user is suggested. The
+   asb credential cannot be used by a container.
+2. **Test device** for `shadow.test_service`, if you want the shadow pushes on
+   a phone.
+3. **Frigate URL** from the Komodo stack: `http://frigate:5000` assumes the
+   same compose network. Auth is disabled in frigate.yml, so no token is
+   needed.
+4. **carport_side_wide car.** It is in `detections` because of the
+   spider-web re-tracking. With parked-spot dedupe it could go back to
+   `alerts` once the shadow log shows the dedupe works there.
+5. **Defaults to confirm:** throttle 20/h, merge window 30 s, car wait 12 s,
+   person update after 6 s.
+6. **One more update for non-person?** If a better image appears after the
+   single push (e.g. the review keeps going), today it is not re-sent. A
+   passive second update is easy to enable if wanted.

@@ -1,0 +1,104 @@
+# frigate-event-processor config. Copy to /config/config.yaml.
+# Secrets come from the container environment via ${VAR}; never write them here.
+
+mqtt:
+  host: mqtt.lan
+  port: 1883
+  username: frigate
+  password: ${MQTT_PASSWORD}
+  topic_prefix: frigate          # subscribes to frigate/reviews and frigate/events (read only)
+  client_id: frigate-event-processor
+
+frigate:
+  # Internal API, used to look up tracked objects and fetch snapshots for the AI
+  # description. Inside the Frigate compose stack this is the unauthenticated
+  # port 5000.
+  url: http://frigate:5000
+  snapshot_height: 720
+
+home_assistant:
+  url: http://10.0.2.206:8123
+  token: ${HA_TOKEN}             # long-lived token for a dedicated HA user
+  notify_service: ticker.notify  # keeps Ticker routing/subscriptions
+  # Global pause: off = snoozed (HA's snooze automation turns it back on).
+  pause_entity: input_boolean.camerapushnotifications
+  # Silence button: HA's "Handle Silence Notification Action" automation keeps
+  # owning SILENCE_<key>; we read the resulting sensor (attribute until={key: epoch}).
+  silence_entity: sensor.frigate_silenced_cameras
+
+llm:
+  enabled: true
+  base_url: https://openrouter.ai/api/v1
+  api_key: ${OPENROUTER_KEY}
+  model: openai/gpt-5-mini
+  extra_body:
+    reasoning:
+      effort: minimal
+  timeout_seconds: 20
+  max_chars: 300
+
+shadow:
+  # true = log every decision (and write decision_log) but do not call
+  # notify_service. Run next to the HA automation and compare.
+  enabled: true
+  # Optional: also deliver shadow pushes to a test device, e.g.
+  # notify.mobile_app_test_iphone. The LLM only runs when this is set.
+  test_service: null
+
+state_file: /data/state.json        # dedupe memory + throttle counts survive restarts
+decision_log: /data/decisions.jsonl # one JSON line per push / update / suppress
+health_port: 8080
+log_level: INFO
+
+engine:
+  frigate_public_url: https://frigate.dibbleapps.com
+  ha_public_url: https://ha.dibbleapps.com   # HA Frigate integration notification proxy
+  category: Frigate
+  silence_minutes: 30            # only used for the button label; HA applies it
+  image: snapshot.jpg            # per tracked object: snapshot.jpg | thumbnail.jpg
+
+  # Cameras in a group share one alert, one silence key and one throttle
+  # bucket. Ungrouped cameras key by camera name.
+  groups:
+    carport: [carport, carport_side, carport_side_wide]
+    porch: [porch, front_steps, front_door]
+    yard: [yard_wide, side_yard, side_yard_back, yard_north]
+
+  merge_window_seconds: 30       # reviews in a group within this gap join one alert
+  max_delay_seconds: 30          # cap for waiting labels, including the AI call
+
+  dedupe:
+    match_iou: 0.5               # new object starting in a parked spot = same object
+    move_iou: 0.4                # below this overlap with its spot it has moved (departure)
+    parked_memory_hours: 24
+    notified_memory_hours: 12
+
+  throttle:                      # safety net; person is exempt (labels.person.throttle)
+    enabled: true
+    max_per_hour: 20
+    notice: true                 # one "<Group> alerts throttled" push per overflow
+
+  # Per-label behaviour. Unlisted labels use "*". Only review severity
+  # >= min_severity notifies, so detection-level labels (animals, bicycle on
+  # most cameras) stay silent until you set min_severity: detection.
+  # Shipped defaults (shown here; you only need to list what you change):
+  labels:
+    person:
+      priority: 100
+      wait_seconds: 0            # push now, then one silent (passive) update
+      update_delay_seconds: 6    # ...with the better picture and AI text
+      ai: true
+      throttle: false
+      stationary_dedupe: false
+      realert_on_move: false
+    package:  {priority: 80, wait_seconds: 10, ai: true}
+    amazon:   {priority: 80, wait_seconds: 10}
+    ups:      {priority: 80, wait_seconds: 10}
+    usps:     {priority: 80, wait_seconds: 10}
+    fedex:    {priority: 80, wait_seconds: 10}
+    dhl:      {priority: 80, wait_seconds: 10}
+    car:      {priority: 50, wait_seconds: 12, ai: true, require_movement: true}
+    bicycle:  {priority: 40, wait_seconds: 10, require_movement: true}
+    "*":      {priority: 10, wait_seconds: 10, ai: true}
+    # Example: turn deer on later without code changes
+    # deer: {min_severity: detection, wait_seconds: 5}

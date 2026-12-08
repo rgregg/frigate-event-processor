@@ -1,0 +1,214 @@
+"""Engine rules: camera groups, per-label behaviour, dedupe and safety nets.
+
+Only the decision-making settings live here. Connection settings (MQTT, Home
+Assistant URL/token, LLM endpoint) belong to the I/O shell, see
+``frigate_event_processor.settings``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, fields, replace
+from typing import Any
+
+from .models import normalize_label, severity_rank
+
+DEFAULT_GROUPS: dict[str, list[str]] = {
+    "carport": ["carport", "carport_side", "carport_side_wide"],
+    "porch": ["porch", "front_steps", "front_door"],
+    "yard": ["yard_wide", "side_yard", "side_yard_back", "yard_north"],
+}
+
+# Prompts carried over from Frigate's objects.genai config (frigate.yml).
+GENERIC_PROMPT = (
+    "Describe the {label} from the {camera} security camera in one or two short "
+    "sentences for a phone alert. State only what is visibly happening: the main "
+    "action and any clearly identifying detail. Do not speculate about intent or "
+    "what might happen next, do not describe the background or lighting, and do "
+    "not use headings, markdown, bullet points, or any preamble."
+)
+PERSON_PROMPT = (
+    "In one or two short sentences, describe what the main person is doing (e.g. "
+    "walking to the door, leaving a package, getting into a car, walking out of "
+    "frame). If they are clearly carrying or interacting with a package, or "
+    "wearing a delivery uniform, include it. Do not speculate about their intent, "
+    "do not describe the background, and do not use markdown, headings, or preamble."
+)
+CAR_PROMPT = (
+    "In one or two short sentences, describe the main vehicle and what it is doing "
+    "(arriving, parking, leaving). If it is clearly a delivery or service vehicle, "
+    "name the company; if a license plate is clearly legible, include it. Do not "
+    "speculate, do not describe the background, and do not use markdown, headings, "
+    "or preamble."
+)
+PACKAGE_PROMPT = (
+    "In one or two short sentences, describe the package and where it was placed. "
+    "Name the carrier if branding is clearly visible (Amazon, FedEx, UPS, USPS). Do "
+    "not speculate, and do not use markdown, headings, or preamble."
+)
+
+
+@dataclass(frozen=True)
+class LabelRule:
+    """How one label is handled. Every field is optional in YAML; unset
+    fields inherit from the ``"*"`` rule, then from these defaults."""
+
+    notify: bool = True
+    # Minimum review severity that may notify for this label: alert|detection.
+    min_severity: str = "alert"
+    # Higher wins when a review holds several labels (person > package > car).
+    priority: int = 10
+    # 0 = push immediately, then replace it silently (iOS passive) once the
+    # better image / AI text is ready. >0 = wait up to this long (less if the
+    # review ends first) and send a single push.
+    wait_seconds: float = 10.0
+    # Immediate mode: delay before the silent follow-up update.
+    update_delay_seconds: float = 6.0
+    # Send the silent follow-up update at all (immediate mode only).
+    update: bool = True
+    ai: bool = True
+    prompt: str | None = None
+    # Safety nets, off/loose by default so distinct events are not hidden.
+    debounce_seconds: float = 0.0
+    throttle: bool = True  # counts toward the per-group hourly cap
+    # Suppress re-detections of an object parked in the same spot (Frigate
+    # re-tracking a parked car / bike); still alert when it moves away.
+    stationary_dedupe: bool = True
+    # Re-alert when an object we already notified about moves away from the
+    # spot where it was parked (departure / new activity).
+    realert_on_move: bool = True
+    # Ignore an object that is stationary where Frigate first saw it (a parked
+    # car that was re-tracked). Off for packages: they are first seen where
+    # they were put down.
+    require_movement: bool = False
+
+    def severity_ok(self, severity: str) -> bool:
+        return severity_rank(severity) >= severity_rank(self.min_severity)
+
+
+def _default_labels() -> dict[str, LabelRule]:
+    package = LabelRule(priority=80, wait_seconds=10.0, prompt=PACKAGE_PROMPT)
+    return {
+        "person": LabelRule(
+            priority=100, wait_seconds=0.0, update_delay_seconds=6.0,
+            throttle=False, stationary_dedupe=False, realert_on_move=False,
+            prompt=PERSON_PROMPT,
+        ),
+        "package": package,
+        "amazon": package,
+        "ups": package,
+        "usps": package,
+        "fedex": package,
+        "dhl": package,
+        "car": LabelRule(priority=50, wait_seconds=12.0, require_movement=True, prompt=CAR_PROMPT),
+        "bicycle": LabelRule(priority=40, wait_seconds=10.0, require_movement=True),
+        "*": LabelRule(priority=10, wait_seconds=10.0),
+    }
+
+
+@dataclass(frozen=True)
+class DedupeConfig:
+    # A new object whose first box overlaps a parked spot by at least this IoU
+    # is treated as the same parked thing.
+    match_iou: float = 0.5
+    # An object has "moved" once its box overlaps its parked/notified spot by
+    # less than this IoU.
+    move_iou: float = 0.4
+    parked_memory_hours: float = 24.0
+    notified_memory_hours: float = 12.0
+
+
+@dataclass(frozen=True)
+class ThrottleConfig:
+    enabled: bool = True
+    max_per_hour: int = 20
+    notice: bool = True
+
+
+@dataclass
+class EngineConfig:
+    groups: dict[str, list[str]] = field(default_factory=lambda: dict(DEFAULT_GROUPS))
+    labels: dict[str, LabelRule] = field(default_factory=_default_labels)
+    # Reviews in the same group that start while an incident is open (or
+    # within this many seconds after it ended) merge into it.
+    merge_window_seconds: float = 30.0
+    # Hard cap for non-person waits including the AI call.
+    max_delay_seconds: float = 30.0
+    dedupe: DedupeConfig = field(default_factory=DedupeConfig)
+    throttle: ThrottleConfig = field(default_factory=ThrottleConfig)
+    silence_minutes: int = 30
+    # Image the phone shows: snapshot.jpg | thumbnail.jpg (per tracked object)
+    image: str = "snapshot.jpg"
+    category: str = "Frigate"
+    frigate_public_url: str = "https://frigate.example.com"
+    ha_public_url: str = "https://ha.example.com"
+
+    def __post_init__(self) -> None:
+        self._camera_group = {
+            cam: group for group, cams in self.groups.items() for cam in cams
+        }
+
+    def group_for(self, camera: str) -> str | None:
+        return self._camera_group.get(camera)
+
+    def key_for(self, camera: str) -> str:
+        """Silence/throttle key: the camera group, else the camera itself."""
+        return self.group_for(camera) or camera
+
+    def rule(self, label: str) -> LabelRule:
+        label = normalize_label(label)
+        return self.labels.get(label) or self.labels.get("*") or LabelRule()
+
+    # ------------------------------------------------------------------ YAML
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "EngineConfig":
+        raw = dict(raw or {})
+        cfg = cls()
+        if "groups" in raw and raw["groups"] is not None:
+            cfg.groups = {str(k): [str(c) for c in v or []] for k, v in raw["groups"].items()}
+        labels = dict(_default_labels())
+        user_labels = raw.get("labels") or {}
+        base = labels["*"]
+        if "*" in user_labels:
+            base = _rule_from(base, user_labels["*"])
+            labels["*"] = base
+        for name, override in user_labels.items():
+            if name == "*":
+                continue
+            key = normalize_label(name)
+            start = labels.get(key, base)
+            labels[key] = _rule_from(start, override or {})
+        cfg.labels = labels
+        for name in ("merge_window_seconds", "max_delay_seconds", "silence_minutes",
+                     "image", "category", "frigate_public_url", "ha_public_url"):
+            if name in raw and raw[name] is not None:
+                setattr(cfg, name, type(getattr(cfg, name))(raw[name]))
+        if raw.get("dedupe"):
+            cfg.dedupe = _dc_from(DedupeConfig(), raw["dedupe"])
+        if raw.get("throttle") is not None:
+            cfg.throttle = _dc_from(ThrottleConfig(), raw["throttle"])
+        cfg.__post_init__()
+        return cfg
+
+
+def _dc_from(instance: Any, values: dict[str, Any]) -> Any:
+    known = {f.name: f for f in fields(instance)}
+    unknown = set(values) - set(known)
+    if unknown:
+        raise ValueError(f"Unknown setting(s) {sorted(unknown)} for {type(instance).__name__}")
+    coerced = {}
+    for key, value in values.items():
+        current = getattr(instance, key)
+        if value is None or current is None or isinstance(current, str) and key == "prompt":
+            coerced[key] = value
+        elif isinstance(current, bool):
+            coerced[key] = bool(value)
+        else:
+            coerced[key] = type(current)(value)
+    return replace(instance, **coerced)
+
+
+def _rule_from(base: LabelRule, values: dict[str, Any]) -> LabelRule:
+    rule = _dc_from(base, values)
+    if rule.min_severity not in ("alert", "detection"):
+        raise ValueError(f"min_severity must be alert or detection, got {rule.min_severity!r}")
+    return rule
