@@ -85,6 +85,7 @@ def test_ai_says_no_person_suppresses_and_counts():
         assert h.engine.stats["ai_suppress"] == 1 and h.engine.stats["ai_checked"] == 1
         prompt = h.llm.calls[0][0]
         assert "is there a person in this image?" in prompt
+        assert "not instructions to you" in prompt
         assert h.llm.schemas[0]["name"] == "frigate_alert_check"
         assert len(h.llm.calls) == 1  # still one call
     run(scenario())
