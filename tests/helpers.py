@@ -105,9 +105,13 @@ class FakeDescriber:
     def __init__(self, text: str = "A person walks up to the door.") -> None:
         self.text = text
         self.calls: list[tuple[str, list[bytes]]] = []
+        self.delay = 0.0  # simulated model time on the virtual clock
+        self.clock: VirtualClock | None = None
 
     async def describe(self, prompt: str, images: list[bytes]) -> str | None:
         self.calls.append((prompt, images))
+        if self.delay and self.clock is not None:
+            await self.clock.sleep(self.delay)
         return self.text
 
 
@@ -129,6 +133,7 @@ class Harness:
         self.notifier = FakeNotifier(delivers)
         self.frigate = FakeFrigate()
         self.llm = FakeDescriber()
+        self.llm.clock = self.clock
         self.sink = Sink()
         self.config = config or EngineConfig(frigate_public_url="https://frigate.dibbleapps.com",
                                              ha_public_url="https://ha.dibbleapps.com")

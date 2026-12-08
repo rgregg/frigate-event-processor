@@ -51,7 +51,9 @@ INCIDENT_RETENTION_SECONDS = 120.0
 INCIDENT_MAX_SECONDS = 300.0
 OBJECT_RETENTION_SECONDS = 3600.0
 API_TIMEOUT_SECONDS = 5.0
-LLM_TIMEOUT_SECONDS = 20.0
+LLM_TIMEOUT_SECONDS = 5.0
+# Silent refreshes of one notification when later reviews/cameras join it.
+MAX_FOLD_UPDATES = 3
 
 
 @dataclass
@@ -59,6 +61,22 @@ class Decision:
     push: bool
     reason: str
     novel_ids: set[str] = field(default_factory=set)
+
+
+@dataclass
+class Timing:
+    """Where the time went for one push (seconds); logged and recorded so a
+    shadow run shows real latency."""
+
+    wait: float = 0.0
+    image: float = 0.0
+    llm: float = 0.0
+    llm_outcome: str = "skipped"  # ok|timeout|error|empty|no_image|off|shadow|blocked|skipped
+
+    def as_dict(self, since_review_start: float) -> dict[str, Any]:
+        return {"wait": round(self.wait, 3), "image": round(self.image, 3),
+                "llm": round(self.llm, 3), "llm_outcome": self.llm_outcome,
+                "since_review_start": round(since_review_start, 3)}
 
 
 @dataclass
@@ -75,6 +93,10 @@ class Incident:
     last_suppression: str | None = None
     first_push_at: float | None = None
     image_object_id: str | None = None
+    description: str | None = None
+    pushed_reviews: set[str] = field(default_factory=set)
+    folds: int = 0
+    fold_pending: bool = False
     task: asyncio.Task | None = None
     task_priority: int | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -188,6 +210,7 @@ class NotificationEngine:
         # decision when a new review or new tracked object joins it, the same
         # way a new review would have been judged on its own.
         self._evaluate(incident, force=new_objects and incident.last_suppression is not None)
+        self._maybe_fold(incident)
         self._prune(now)
 
     async def handle_event_payload(self, payload: dict[str, Any]) -> None:
@@ -354,9 +377,11 @@ class NotificationEngine:
     async def _process(self, incident: Incident, label: str) -> None:
         rule = self.config.rule(label)
         start = self.clock.now()
+        timing = Timing()
         try:
             if rule.wait_seconds > 0:
                 await self._wait_settled(incident, start + rule.wait_seconds)
+            timing.wait = self.clock.now() - start
 
             objects = await self._resolve_objects(incident)
             label_objects = [o for o in objects if o.matches(label)]
@@ -386,58 +411,157 @@ class NotificationEngine:
                 incident.first_push_at = now
 
             if rule.wait_seconds <= 0:
-                await self._push(incident, label, chosen, None, passive=False, reason="immediate")
+                await self._push(incident, label, chosen, None, passive=False,
+                                 reason="immediate", timing=timing)
                 if rule.update:
                     await self._follow_up(incident, label, rule, chosen)
             else:
                 deadline = start + self.config.max_delay_seconds
+                timeout = min(self.llm_timeout, max(0.5, deadline - self.clock.now()))
                 description = await self._describe(incident, label, rule, chosen,
-                                                   timeout=max(1.0, deadline - self.clock.now()))
+                                                   timeout=timeout, timing=timing)
                 late = await self._allowed(incident.key)
                 if late:
                     self._record(incident, label, "suppress", late, objects=objects)
                     return
-                await self._push(incident, label, chosen, description, passive=False, reason="settled")
+                await self._push(incident, label, chosen, description, passive=False,
+                                 reason="settled", timing=timing)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - one bad event must not kill the engine
             logger.exception("Processing incident %s failed", incident.id)
+        finally:
+            # Reviews that joined after this flow's last send get folded in.
+            asyncio.get_running_loop().call_soon(self._maybe_fold, incident)
 
     async def _follow_up(self, incident: Incident, label: str, rule: LabelRule,
                          first: TrackedObject | None) -> None:
-        await self._wait_settled(incident, self.clock.now() + rule.update_delay_seconds)
+        start = self.clock.now()
+        timing = Timing()
+        await self._wait_settled(incident, start + rule.update_delay_seconds)
+        timing.wait = self.clock.now() - start
         if await self._allowed(incident.key):
             return
         objects = await self._resolve_objects(incident)
         novel = {o.id for o in objects if o.id in self.registry.notified}
         chosen = select_object(objects, label, self._priority, novel) or first
-        description = await self._describe(incident, label, rule, chosen, timeout=self.llm_timeout)
-        if description is None and (chosen is None or (first is not None and chosen.id == first.id)):
+        description = await self._describe(incident, label, rule, chosen,
+                                           timeout=self.llm_timeout, timing=timing)
+        joined = bool(set(incident.reviews) - incident.pushed_reviews)
+        if description is None and not joined and (
+                chosen is None or (first is not None and chosen.id == first.id)):
             return  # nothing new to show
         if await self._allowed(incident.key):
             return
-        await self._push(incident, label, chosen, description, passive=True, reason="update")
+        await self._push(incident, label, chosen, description, passive=True,
+                         reason="update", timing=timing)
+
+    async def _fold(self, incident: Incident) -> None:
+        """A review/camera joined an incident that already pushed: refresh the
+        same notification silently (same tag, passive), no second alert and
+        no new LLM call; the existing description is kept."""
+        try:
+            label = incident.notified_label
+            if label is None or incident.busy():
+                return
+            if await self._allowed(incident.key):
+                return
+            objects = await self._resolve_objects(incident)
+            now = self.clock.now()
+            rule = self.config.rule(label)
+            for obj in objects:
+                if obj.matches(label) and obj.id not in self.registry.notified \
+                        and self.registry.verdict(obj, rule).novel:
+                    self.registry.mark_notified(obj, now)
+            for review_id in incident.reviews:
+                self.registry.mark_review(review_id, now)
+            current = self.objects.get(incident.image_object_id or "")
+            chosen = current or select_object(objects, label, self._priority)
+            incident.folds += 1
+            await self._push(incident, label, chosen, incident.description, passive=True,
+                             reason="merged", timing=Timing())
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("Folding review into incident %s failed", incident.id)
+        finally:
+            incident.fold_pending = False
+
+    def _maybe_fold(self, incident: Incident) -> None:
+        if (
+            incident.notified_priority is None
+            or incident.busy()
+            or incident.fold_pending
+            or incident.folds >= MAX_FOLD_UPDATES
+            or not set(incident.reviews) - incident.pushed_reviews
+        ):
+            return
+        incident.fold_pending = True
+        self._spawn(self._fold(incident))
+
+    async def _timed(self, coro: Coroutine[Any, Any, Any], timeout: float) -> Any:
+        """Like asyncio.wait_for but on the engine clock (testable)."""
+        work = asyncio.ensure_future(coro)
+        timer = asyncio.ensure_future(self.clock.sleep(timeout))
+        try:
+            await asyncio.wait({work, timer}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in (work, timer):
+                if not t.done():
+                    t.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await t
+        if work.cancelled() or not work.done():
+            raise asyncio.TimeoutError
+        return work.result()
 
     async def _describe(self, incident: Incident, label: str, rule: LabelRule,
-                        obj: TrackedObject | None, timeout: float) -> str | None:
+                        obj: TrackedObject | None, timeout: float,
+                        timing: Timing | None = None) -> str | None:
+        timing = timing or Timing()
         if not (rule.ai and self.describer and self.frigate and obj is not None):
+            timing.llm_outcome = "off"
             return None
         if not self.notifier.delivers:
+            timing.llm_outcome = "shadow"
             return None  # shadow/log-only: nobody would see the text
         if await self._allowed(incident.key):
+            timing.llm_outcome = "blocked"
             return None
+        t0 = self.clock.now()
         try:
-            image = await asyncio.wait_for(self.frigate.get_snapshot(obj.id), API_TIMEOUT_SECONDS)
-            if not image:
-                return None
-            review = self._review_for(incident, obj)
-            prompt = build_prompt(rule, label, obj.camera or review.camera, review.sub_labels)
-            self.stats["llm_calls"] += 1
-            text = await asyncio.wait_for(self.describer.describe(prompt, [image]), timeout)
-            return clean_description(text, self.llm_max_chars)
+            image = await self._timed(self.frigate.get_snapshot(obj.id), API_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - network
+            timing.image = self.clock.now() - t0
+            timing.llm_outcome = "no_image"
+            logger.warning("Snapshot for %s failed: %s", obj.id, exc)
+            return None
+        timing.image = self.clock.now() - t0
+        if not image:
+            timing.llm_outcome = "no_image"
+            return None
+        review = self._review_for(incident, obj)
+        prompt = build_prompt(rule, label, obj.camera or review.camera, review.sub_labels)
+        self.stats["llm_calls"] += 1
+        t1 = self.clock.now()
+        try:
+            text = await self._timed(self.describer.describe(prompt, [image]), timeout)
+        except asyncio.TimeoutError:
+            timing.llm = self.clock.now() - t1
+            timing.llm_outcome = "timeout"
+            self.stats["llm_timeouts"] = self.stats.get("llm_timeouts", 0) + 1
+            logger.warning("AI description for %s timed out after %.1fs; sending without it",
+                           obj.id, timeout)
+            return None
         except Exception as exc:  # noqa: BLE001 - LLM/network
+            timing.llm = self.clock.now() - t1
+            timing.llm_outcome = "error"
             logger.warning("AI description for %s failed: %s", obj.id, exc)
             return None
+        timing.llm = self.clock.now() - t1
+        cleaned = clean_description(text, self.llm_max_chars)
+        timing.llm_outcome = "ok" if cleaned else "empty"
+        return cleaned
 
     def _review_for(self, incident: Incident, obj: TrackedObject | None) -> Review:
         if obj is not None:
@@ -468,14 +592,24 @@ class NotificationEngine:
         )
 
     async def _push(self, incident: Incident, label: str, obj: TrackedObject | None,
-                    description: str | None, *, passive: bool, reason: str) -> None:
+                    description: str | None, *, passive: bool, reason: str,
+                    timing: Timing | None = None) -> None:
         note = build_alert(self.config, self._content(incident, label, obj),
                            now=self.clock.now(), description=description, passive=passive)
         incident.image_object_id = obj.id if obj else None
+        incident.pushed_reviews.update(incident.reviews)
+        if description:
+            incident.description = description
         self.stats["updates" if passive else "pushes"] += 1
+        timing = timing or Timing()
+        review_start = min(r.start_time for r in incident.reviews.values())
+        timing_dict = timing.as_dict(since_review_start=self.clock.now() - review_start)
         self._record(incident, label, "update" if passive else "push", reason,
                      notification=note, image_object=obj.id if obj else None,
-                     described=description is not None)
+                     described=description is not None, timing=timing_dict)
+        logger.info("TIMING %s %s tag=%s wait=%.2fs image=%.2fs llm=%.2fs (%s) since_review_start=%.2fs",
+                    "update" if passive else "push", reason, note.tag, timing.wait, timing.image,
+                    timing.llm, timing.llm_outcome, timing_dict["since_review_start"])
         await self._send(note)
 
     async def _send(self, note: Notification) -> None:

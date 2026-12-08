@@ -60,9 +60,9 @@ class LabelRule:
     # 0 = push immediately, then replace it silently (iOS passive) once the
     # better image / AI text is ready. >0 = wait up to this long (less if the
     # review ends first) and send a single push.
-    wait_seconds: float = 10.0
+    wait_seconds: float = 3.0
     # Immediate mode: delay before the silent follow-up update.
-    update_delay_seconds: float = 6.0
+    update_delay_seconds: float = 3.0
     # Send the silent follow-up update at all (immediate mode only).
     update: bool = True
     ai: bool = True
@@ -86,10 +86,10 @@ class LabelRule:
 
 
 def _default_labels() -> dict[str, LabelRule]:
-    package = LabelRule(priority=80, wait_seconds=10.0, prompt=PACKAGE_PROMPT)
+    package = LabelRule(priority=80, wait_seconds=3.0, prompt=PACKAGE_PROMPT)
     return {
         "person": LabelRule(
-            priority=100, wait_seconds=0.0, update_delay_seconds=6.0,
+            priority=100, wait_seconds=0.0, update_delay_seconds=3.0,
             throttle=False, stationary_dedupe=False, realert_on_move=False,
             prompt=PERSON_PROMPT,
         ),
@@ -99,9 +99,9 @@ def _default_labels() -> dict[str, LabelRule]:
         "usps": package,
         "fedex": package,
         "dhl": package,
-        "car": LabelRule(priority=50, wait_seconds=12.0, require_movement=True, prompt=CAR_PROMPT),
-        "bicycle": LabelRule(priority=40, wait_seconds=10.0, require_movement=True),
-        "*": LabelRule(priority=10, wait_seconds=10.0),
+        "car": LabelRule(priority=50, wait_seconds=3.0, require_movement=True, prompt=CAR_PROMPT),
+        "bicycle": LabelRule(priority=40, wait_seconds=3.0, require_movement=True),
+        "*": LabelRule(priority=10, wait_seconds=3.0),
     }
 
 
@@ -132,7 +132,7 @@ class EngineConfig:
     # within this many seconds after it ended) merge into it.
     merge_window_seconds: float = 30.0
     # Hard cap for non-person waits including the AI call.
-    max_delay_seconds: float = 30.0
+    max_delay_seconds: float = 10.0
     dedupe: DedupeConfig = field(default_factory=DedupeConfig)
     throttle: ThrottleConfig = field(default_factory=ThrottleConfig)
     silence_minutes: int = 30

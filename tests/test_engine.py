@@ -343,7 +343,7 @@ def test_pause_during_wait_drops_push_and_skips_llm():
         h = Harness()
         await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 9, 9]))
         await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
-        await h.wait(5)
+        await h.wait(1)
         h.home.enabled = False
         await h.finish()
         assert h.notifier.sent == [] and h.llm.calls == []
@@ -589,4 +589,176 @@ def test_review_after_unpause_in_same_incident_notifies():
         await h.finish()
         assert [a for a, _ in h.sink.actions()].count("push") == 1
         assert h.sink.actions()[0] == ("suppress", "paused")
+    run(scenario())
+
+
+# --------------------------------------------------------------------------
+# Latency-bound defaults, fold-in after the push, timing records
+
+def test_latency_defaults():
+    from frigate_event_processor.settings import settings_from_dict
+    cfg = EngineConfig()
+    for label in ["car", "package", "amazon", "ups", "usps", "fedex", "dhl", "bicycle", "deer"]:
+        assert cfg.rule(label).wait_seconds == 3.0, label
+    assert cfg.rule("person").wait_seconds == 0 and cfg.rule("person").update_delay_seconds == 3.0
+    assert cfg.max_delay_seconds == 10.0
+    assert cfg.merge_window_seconds == 30.0
+    assert settings_from_dict({}).llm.timeout_seconds == 5.0
+
+
+def test_car_push_lands_after_wait_plus_llm_with_timing():
+    async def scenario():
+        h = Harness()
+        h.llm.delay = 1.0
+        await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 100, 100]))
+        await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
+        await h.wait(3.5)
+        assert h.notifier.sent == []
+        await h.wait(0.6)
+        assert len(h.notifier.sent) == 1
+        await h.finish()
+        push = [d for d in h.sink.items if d["action"] == "push"][0]
+        t = push["timing"]
+        assert t["wait"] == 3.0 and t["llm"] == 1.0 and t["llm_outcome"] == "ok"
+        assert t["since_review_start"] == 4.0
+        assert "image" in t
+    run(scenario())
+
+
+def test_llm_timeout_sends_push_without_ai_text():
+    async def scenario():
+        h = Harness()
+        h.llm.delay = 30.0
+        await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 100, 100]))
+        await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
+        await h.wait(8.1)  # 3 s wait + 5 s LLM timeout
+        assert len(h.notifier.sent) == 1
+        assert h.notifier.sent[0].message == "Car detected on Carport."
+        await h.finish()
+        t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
+        assert t["llm_outcome"] == "timeout" and t["llm"] == 5.0
+        assert t["since_review_start"] <= 10.0  # within max_delay_seconds
+    run(scenario())
+
+
+def test_person_update_after_three_seconds_and_timing():
+    async def scenario():
+        h = Harness()
+        await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
+        await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
+        await h.wait(2.9)
+        assert len(h.notifier.sent) == 1
+        await h.wait(0.2)
+        assert len(h.notifier.sent) == 2 and h.notifier.sent[1].passive
+        await h.finish()
+        push, update = [d for d in h.sink.items if d["action"] in ("push", "update")]
+        assert push["timing"]["since_review_start"] == 0.0
+        assert update["timing"]["wait"] == 3.0 and update["timing"]["llm_outcome"] == "ok"
+    run(scenario())
+
+
+def test_later_camera_after_car_push_is_folded_silently():
+    async def scenario():
+        h = Harness()
+        await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 100, 100]))
+        r1 = review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"])
+        await h.review("new", r1)
+        await h.wait(5)
+        assert len(h.notifier.sent) == 1
+        # The same car shows up on another carport-group camera afterwards.
+        await h.obj(event("c9", "carport_side", "car", start=h.now, box=[0, 0, 80, 80]))
+        r2 = review_data("r2", "carport_side", start=h.now, detections=["c9"], objects=["car"],
+                         zones=["neighbors_yard"])
+        await h.review("new", r2)
+        await h.finish()
+        assert [n.passive for n in h.notifier.sent] == [False, True]
+        fold = h.notifier.sent[1]
+        assert fold.data["tag"] == "frigate-r1"
+        assert fold.message == h.notifier.sent[0].message  # keeps the AI text
+        assert len(h.llm.calls) == 1  # no new LLM call for the fold
+        assert ("update", "merged") in h.sink.actions()
+        # Further updates of the already-folded review do not fold again.
+        before = len(h.notifier.sent)
+        await h.review("update", dict(r2), r2)
+        await h.finish()
+        assert len(h.notifier.sent) == before
+    run(scenario())
+
+
+def test_review_after_end_within_merge_window_folds_and_object_is_then_known():
+    async def scenario():
+        h = Harness()
+        await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
+        r1 = review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"])
+        await h.review("new", r1)
+        await h.wait(5)
+        await h.review("end", dict(r1, end_time=h.now), r1)
+        await h.wait(20)  # inside the 30 s merge window
+        await h.obj(event("p2", "front_steps", "person", start=h.now, box=PERSON_BOX))
+        r2 = review_data("r2", "front_steps", start=h.now, detections=["p2"], objects=["person"])
+        await h.review("new", r2)
+        await h.review("end", dict(r2, end_time=h.now + 2), r2)
+        await h.finish()
+        assert [n.passive for n in h.notifier.sent] == [False, True, True]
+        assert {n.data["tag"] for n in h.notifier.sent} == {"frigate-r1"}
+        assert h.sink.actions()[-1] == ("update", "merged")
+        # Long after, the same tracked person p2 in a new review is a duplicate.
+        await h.wait(300)
+        await h.review("new", review_data("r3", "front_steps", start=h.now, detections=["p2"],
+                                          objects=["person"]))
+        await h.finish()
+        assert len([n for n in h.notifier.sent if not n.passive]) == 1
+        assert h.sink.actions()[-1] == ("suppress", "duplicate")
+    run(scenario())
+
+
+def test_review_joining_during_person_follow_up_is_in_that_update():
+    async def scenario():
+        h = Harness()
+        await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
+        await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
+        await h.wait(1)
+        await h.obj(event("p2", "front_door", "person", start=h.now, box=PERSON_BOX))
+        await h.review("new", review_data("r2", "front_door", start=h.now, detections=["p2"],
+                                          objects=["person"]))
+        await h.finish()
+        # Initial push + the 3 s update; r2 was already included, no extra fold.
+        assert [n.passive for n in h.notifier.sent] == [False, True]
+    run(scenario())
+
+
+def test_folds_are_capped_and_respect_pause():
+    async def scenario():
+        h = Harness()
+        await h.obj(event("c1", "yard_wide", "car", start=T0, box=[0, 0, 10, 10]))
+        await h.review("new", review_data("r1", "yard_wide", start=T0, detections=["c1"], objects=["car"]))
+        await h.wait(5)
+        cams = ["side_yard", "side_yard_back", "yard_north", "yard_wide", "side_yard"]
+        for i, cam in enumerate(cams):
+            await h.obj(event(f"x{i}", cam, "car", start=h.now, box=[20 * i, 0, 20 * i + 10, 10]))
+            await h.review("new", review_data(f"rx{i}", cam, start=h.now, detections=[f"x{i}"],
+                                              objects=["car"]))
+            await h.wait(2)
+        await h.finish()
+        assert [n.passive for n in h.notifier.sent] == [False, True, True, True]
+        h.home.enabled = False
+        await h.obj(event("y1", "side_yard", "car", start=h.now, box=[0, 50, 10, 60]))
+        await h.review("new", review_data("ry", "side_yard", start=h.now, detections=["y1"], objects=["car"]))
+        await h.finish()
+        assert len(h.notifier.sent) == 4
+    run(scenario())
+
+
+def test_no_fold_while_paused_or_silenced():
+    async def scenario():
+        h = Harness()
+        await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 10, 10]))
+        await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
+        await h.wait(5)
+        h.home.silenced = {"carport": h.now + 1800}
+        await h.obj(event("c2", "carport_side", "car", start=h.now, box=[0, 0, 10, 10]))
+        await h.review("new", review_data("r2", "carport_side", start=h.now, detections=["c2"],
+                                          objects=["car"]))
+        await h.finish()
+        assert len(h.notifier.sent) == 1
     run(scenario())

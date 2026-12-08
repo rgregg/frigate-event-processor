@@ -10,7 +10,10 @@ Alert Notifications" HA automation.
 
 - One alert per event. A person is pushed immediately, then replaced silently
   (iOS `interruption-level: passive`) with the better picture and AI text.
-  Other labels wait briefly (configurable) and send a single push.
+  Other labels wait 3 s (configurable, less if the review ends) and send a
+  single push. The AI call has a 5 s timeout, and the push lands at most 10 s
+  after the review started. If the call times out, the push goes without AI
+  text.
 - Right picture. The image is the tracked object that matches the trigger
   label, preferring new (not parked or already-notified) objects, then the most
   recently started one. Frigate's `detections` list is not in time order, so
@@ -37,6 +40,7 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
                                              │
            person (wait 0): push now ──► passive update (better image + AI text)
            others (wait N): settle ≤ N s (or review end) ─► AI text ─► single push
+           later review/camera in the same incident ─► silent refresh, same tag
 ```
 
 - **Severity.** Each label has `min_severity` (default `alert`), so
@@ -46,6 +50,12 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
 - **Escalation.** An incident runs once per priority level. A person (priority
   100) appearing in a car incident (50) pushes again, interrupting with the
   same tag, even if the car was suppressed. More cars do not.
+- **Late arrivals.** A review or camera that joins the incident after its push
+  (while it is still open, or within the 30 s merge window after it ended)
+  refreshes the same notification silently. The refresh keeps the tag, is
+  passive, makes no new LLM call and keeps the existing text. At most 3 such
+  refreshes are sent per incident. Its tracked objects are remembered, so a
+  later review of the same object is still a duplicate.
 - **Groups.** `carport`, `porch` and `yard` (see config). Ungrouped cameras key
   by camera name. The key is used for merging, `SILENCE_<key>` and the
   throttle.
@@ -98,7 +108,13 @@ The health endpoint is `GET :8080/` and returns 200 once MQTT is connected.
 
 `shadow.enabled: true` sends nothing to `ticker.notify`. Every decision is
 logged and appended to `/data/decisions.jsonl`
-(`{"action": "push|update|suppress", "reason": ..., "title": ..., "image": ...}`).
+(`{"action": "push|update|suppress", "reason": ..., "title": ..., "image": ..., "timing": ...}`).
+Each push and update carries `timing`, in seconds: `wait` (settle or update
+delay), `image` (snapshot fetch), `llm` (model call), `llm_outcome`
+(`ok`/`timeout`/`error`/`shadow`/...) and `since_review_start` (from Frigate's
+review start to the send). The same values are in a `TIMING` log line. In
+log-only shadow mode, `image` and `llm` are 0 with outcome `shadow` because
+no call is made. Set a `test_service` to measure real LLM latency.
 Set `shadow.test_service: notify.mobile_app_<test_phone>` to also deliver
 the shadow pushes to a test device. The LLM runs only when such a target is
 set. Flip `shadow.enabled: false` (and disable the HA automation) to cut over.
@@ -124,8 +140,8 @@ defaults. Per-label fields:
 | `notify` | true | label may trigger a push |
 | `min_severity` | alert | `alert` or `detection` |
 | `priority` | 10 | person 100, package/carriers 80, car 50, bicycle 40 |
-| `wait_seconds` | 10 | 0 = push now and update silently; >0 = settle, then one push |
-| `update_delay_seconds` | 6 | delay of the silent update (immediate mode) |
+| `wait_seconds` | 3 | 0 = push now and update silently; >0 = settle, then one push |
+| `update_delay_seconds` | 3 | delay of the silent update (immediate mode) |
 | `ai` / `prompt` | true / Frigate's prompts | AI description and its prompt (`{label}`, `{camera}`) |
 | `debounce_seconds` | 0 | optional per-group-per-label safety net |
 | `throttle` | true | counts toward `throttle.max_per_hour` (person: false) |
