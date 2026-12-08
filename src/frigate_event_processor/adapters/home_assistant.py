@@ -107,6 +107,7 @@ class HomeAssistantNotifier:
     """Delivers through ``ticker.notify`` (or any HA service)."""
 
     delivers = True
+    wants_ai = True
 
     def __init__(self, client: HomeAssistantClient, service: str = "ticker.notify") -> None:
         self.client = client
@@ -129,12 +130,17 @@ class ShadowNotifier:
     images and AI text can be compared with the live HA automation.
     """
 
-    def __init__(self, test: HomeAssistantNotifier | None = None) -> None:
+    def __init__(self, test: HomeAssistantNotifier | None = None, *, call_llm: bool = False) -> None:
         self.test = test
+        self.call_llm = call_llm
 
     @property
     def delivers(self) -> bool:
         return self.test is not None
+
+    @property
+    def wants_ai(self) -> bool:
+        return self.test is not None or self.call_llm
 
     async def send(self, notification: Notification) -> None:
         logger.info("SHADOW %s tag=%s passive=%s title=%r message=%r image=%s",

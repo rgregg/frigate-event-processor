@@ -97,6 +97,24 @@ turned off if Explore search really is unused.
 
 ## What changed or is new
 
+- **AI checks Frigate's label and can overrule it.** The one LLM call (JSON
+  schema output, same 5 s budget) returns the description, whether the
+  reported label is visible, which configured label is actually in the image
+  (or `none`), and a short reason. Frigate's detector is the weaker
+  classifier, so:
+  - not visible and none of the labels: no push, logged as
+    `suppressed_by_ai` with reason, snapshot object and review id, counted;
+  - not visible but another label (person → deer, car → ups): the AI label
+    gives the title and its rules decide (notify, severity, priority, dedupe);
+    both labels are logged. A label with no rule of its own (e.g. deer by
+    default) stays silent;
+  - unsure, timeout, error or unparsable: push as Frigate said (fail open);
+  - skipped for Frigate-confirmed objects (recognised face, known plate).
+
+  A suppressed event is not used up: one re-check (`ai_verify.rechecks`) when
+  a new object joins or Frigate's best snapshot improves. On for every label,
+  `*` included, active by default (`ai_verify.mode: enforce`); `log_only`
+  records what it would have done and still pushes.
 - **One push per event, with the AI text in it.** No label sends a first push
   without text, and there is no follow-up update. The 5 s budget
   (`alert_budget_seconds`) starts when the engine decides to alert, that is
@@ -134,6 +152,8 @@ turned off if Explore search really is unused.
 
 ## Default label behaviour (matches today's Frigate alert labels)
 
+AI verification (`ai_verify`) is on for every label.
+
 | label | priority | mode | AI | dedupe |
 |---|---|---|---|---|
 | person | 100 | no settle; one push with text ≤ 5 s | yes | same tracked object only; throttle-exempt |
@@ -153,9 +173,10 @@ detection-level labels stay silent. Enable one with e.g.
 2. Compare `/data/decisions.jsonl` with HA's `FRIGATE_NOTIF` system-log
    lines. For each review the log shows push, update or suppress, with the
    reason, title, message and image URL, plus `timing` (wait, image fetch, LLM
-   time and outcome, seconds since the review started). Real LLM latency shows
-   up only when `test_service` is set, because log-only shadow mode never calls
-   the LLM.
+   time and outcome, seconds since the review started) and the `ai` record
+   (Frigate label, AI label, visible, reason, action). `shadow.call_llm: true`
+   (default) calls the LLM in shadow mode too, one call per alert that would
+   have been pushed, so latency and AI suppressions/relabels are real.
 3. Optional: set `shadow.test_service: notify.mobile_app_<test device>` to get
    the shadow pushes, with AI text, on a test phone.
 4. Cut-over (separate approval): disable HA automation `2026033001`, keep the
@@ -164,7 +185,9 @@ detection-level labels stay silent. Enable one with e.g.
 
 ## Testing
 
-`pytest` runs 57 tests. Engine scenarios on Frigate 0.18.3-shaped payloads
+`pytest` runs 83 tests (26 for AI verification: parsing, judging, suppress,
+relabel to configured and unconfigured labels, fail-open paths, confirmed
+skips, bounded re-checks, log-only and off modes). Engine scenarios on Frigate 0.18.3-shaped payloads
 cover every rule above: silence, pause, mid-wait pause, re-decision after unpause, groups, merge, late reviews folded silently after the push (including within the merge window after the end), fold cap, no fold while silenced, budget exhaustion (LLM and slow snapshot) without follow-up, configurable budget, person text in the first push, timing records, a new car joining a parked-car incident,
 escalation, parked re-track, departure, throttle notice and roll, debounce,
 detection-level opt-in, shadow without LLM, LLM failure, restart state and
@@ -199,3 +222,9 @@ this was written; once one exists, `--replay` runs it end to end.
 6. **One more update for non-person?** If a better image appears after the
    single push (e.g. the review keeps going), today it is not re-sent. A
    passive second update is easy to enable if wanted.
+7. **AI verification defaults.** Shadow mode now calls the LLM for every
+   would-be push (`shadow.call_llm: true`), which costs about one gpt-5-mini
+   call per alert during shadow. Also to confirm: the extra labels the AI may
+   name (`ai_verify.extra_labels`: common animals, bicycle, motorcycle) and one
+   re-check per suppressed event. If the shadow log shows wrong suppressions,
+   switch to `ai_verify.mode: log_only` before cut-over.

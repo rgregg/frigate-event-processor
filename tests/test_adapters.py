@@ -224,3 +224,20 @@ def test_replay_of_capture(tmp_path, capsys):
     out = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [(d["action"], d["label"]) for d in out] == [("push", "person"), ("push", "car")]
     assert engine.stats["llm_calls"] == 0
+
+
+def test_llm_schema_becomes_response_format():
+    from frigate_event_processor.core.ai_verify import response_schema
+    llm = OpenAICompatibleDescriber(base_url="https://openrouter.ai/api/v1", api_key="k",
+                                    model="openai/gpt-5-mini",
+                                    extra_body={"reasoning": {"effort": "minimal"}})
+    schema = response_schema(["person", "car"])
+    body = llm.build_request("p", [b"i"], schema)
+    assert body["response_format"] == {"type": "json_schema", "json_schema": schema}
+    assert "response_format" not in llm.build_request("p", [b"i"])
+
+
+def test_shadow_notifier_wants_ai_switch():
+    assert ShadowNotifier().wants_ai is False
+    assert ShadowNotifier(call_llm=True).wants_ai is True
+    assert settings_from_dict({}).shadow.call_llm is True

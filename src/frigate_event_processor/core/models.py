@@ -50,6 +50,8 @@ class Review:
     objects: list[str] = field(default_factory=list)  # normalised, de-duplicated
     sub_labels: list[str] = field(default_factory=list)
     zones: list[str] = field(default_factory=list)
+    # Labels Frigate confirmed (recognised face, known plate): "<label>-verified".
+    verified: list[str] = field(default_factory=list)
 
     @property
     def ended(self) -> bool:
@@ -61,10 +63,13 @@ class Review:
             return None
         inner = data.get("data") or {}
         objects: list[str] = []
+        verified: list[str] = []
         for raw in inner.get("objects") or []:
             label = normalize_label(str(raw))
             if label and label not in objects:
                 objects.append(label)
+            if str(raw).lower().endswith("-verified") and label not in verified:
+                verified.append(label)
         sub_labels: list[str] = []
         for raw in inner.get("sub_labels") or []:
             # Older payloads used [name, score] pairs.
@@ -81,6 +86,7 @@ class Review:
             objects=objects,
             sub_labels=sub_labels,
             zones=[str(z) for z in inner.get("zones") or []],
+            verified=verified,
         )
 
 

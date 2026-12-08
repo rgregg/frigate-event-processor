@@ -63,6 +63,13 @@ class LabelRule:
     settle_seconds: float = 2.0
     ai: bool = True
     prompt: str | None = None
+    # AI verification: the same LLM call also says whether this label is
+    # really in the snapshot (and what is). Skipped when Frigate already
+    # confirmed the object (recognised face, known plate).
+    ai_verify: bool = True
+    # How the question names the label ("is there <subject> in this image?").
+    # Default: "a <label>".
+    verify_subject: str | None = None
     # Safety nets, off/loose by default so distinct events are not hidden.
     debounce_seconds: float = 0.0
     throttle: bool = True  # counts toward the per-group hourly cap
@@ -82,7 +89,13 @@ class LabelRule:
 
 
 def _default_labels() -> dict[str, LabelRule]:
-    package = LabelRule(priority=80, settle_seconds=2.0, prompt=PACKAGE_PROMPT)
+    package = LabelRule(priority=80, settle_seconds=2.0, prompt=PACKAGE_PROMPT,
+                        verify_subject="a package or parcel")
+
+    def carrier(name: str) -> LabelRule:
+        # Frigate's carrier labels are logo attributes (on a van, a box or a uniform).
+        return replace(package, verify_subject=f"a {name} delivery (logo on a package, vehicle or uniform)")
+
     return {
         "person": LabelRule(
             priority=100, settle_seconds=0.0,
@@ -90,12 +103,12 @@ def _default_labels() -> dict[str, LabelRule]:
             prompt=PERSON_PROMPT,
         ),
         "package": package,
-        "amazon": package,
-        "ups": package,
-        "usps": package,
-        "fedex": package,
-        "dhl": package,
-        "car": LabelRule(priority=50, settle_seconds=2.0, require_movement=True, prompt=CAR_PROMPT),
+        "amazon": carrier("Amazon"),
+        "ups": carrier("UPS"),
+        "usps": carrier("USPS"),
+        "fedex": carrier("FedEx"),
+        "dhl": carrier("DHL"),
+        "car": LabelRule(priority=50, settle_seconds=2.0, verify_subject="a car or other vehicle", require_movement=True, prompt=CAR_PROMPT),
         "bicycle": LabelRule(priority=40, settle_seconds=2.0, require_movement=True),
         "*": LabelRule(priority=10, settle_seconds=2.0),
     }
@@ -111,6 +124,24 @@ class DedupeConfig:
     move_iou: float = 0.4
     parked_memory_hours: float = 24.0
     notified_memory_hours: float = 12.0
+
+
+@dataclass(frozen=True)
+class AiVerifyConfig:
+    # enforce  = suppress / relabel on the model's answer (default; the engine
+    #            runs in shadow mode first anyway)
+    # log_only = record what would have been suppressed/relabelled, push as Frigate said
+    # off      = plain description, no verification question
+    mode: str = "enforce"
+    # Extra labels the model may answer with besides the configured ones
+    # (relabelling to a label without its own rule is suppressed).
+    extra_labels: tuple[str, ...] = ("dog", "cat", "deer", "raccoon", "fox", "rabbit",
+                                     "bird", "squirrel", "bicycle", "motorcycle")
+    # An AI-suppressed incident may be re-checked this many times when a new
+    # object joins or Frigate's best snapshot improves.
+    rechecks: int = 1
+    # "Better snapshot" = the object's top score rose by at least this much.
+    recheck_score_gain: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -134,6 +165,7 @@ class EngineConfig:
     alert_budget_seconds: float = 5.0
     dedupe: DedupeConfig = field(default_factory=DedupeConfig)
     throttle: ThrottleConfig = field(default_factory=ThrottleConfig)
+    ai_verify: AiVerifyConfig = field(default_factory=AiVerifyConfig)
     silence_minutes: int = 30
     # Image the phone shows: snapshot.jpg | thumbnail.jpg (per tracked object)
     image: str = "snapshot.jpg"
@@ -152,6 +184,16 @@ class EngineConfig:
     def key_for(self, camera: str) -> str:
         """Silence/throttle key: the camera group, else the camera itself."""
         return self.group_for(camera) or camera
+
+    def explicit_rule(self, label: str) -> LabelRule | None:
+        """The label's own rule, or None if it would fall back to "*"."""
+        label = normalize_label(label)
+        return None if label == "*" else self.labels.get(label)
+
+    def ai_candidates(self) -> list[str]:
+        names = [n for n in self.labels if n != "*"]
+        names += [n for n in self.ai_verify.extra_labels if n not in names]
+        return names
 
     def rule(self, label: str) -> LabelRule:
         label = normalize_label(label)
@@ -185,6 +227,13 @@ class EngineConfig:
             cfg.dedupe = _dc_from(DedupeConfig(), raw["dedupe"])
         if raw.get("throttle") is not None:
             cfg.throttle = _dc_from(ThrottleConfig(), raw["throttle"])
+        if raw.get("ai_verify") is not None:
+            values = dict(raw["ai_verify"])
+            if "extra_labels" in values:
+                values["extra_labels"] = tuple(normalize_label(x) for x in values["extra_labels"] or [])
+            cfg.ai_verify = _dc_from(AiVerifyConfig(), values)
+            if cfg.ai_verify.mode not in ("enforce", "log_only", "off"):
+                raise ValueError(f"ai_verify.mode must be enforce, log_only or off, got {cfg.ai_verify.mode!r}")
         cfg.__post_init__()
         return cfg
 

@@ -41,8 +41,12 @@ shadow:
   # notify_service. Run next to the HA automation and compare.
   enabled: true
   # Optional: also deliver shadow pushes to a test device, e.g.
-  # notify.mobile_app_test_iphone. The LLM only runs when this is set.
+  # notify.mobile_app_test_iphone.
   test_service: null
+  # Call the LLM in shadow mode even without test_service, so the decision
+  # log shows real latency and what AI verification suppressed/relabelled.
+  # One call per alert that would have been pushed.
+  call_llm: true
 
 state_file: /data/state.json        # dedupe memory + throttle counts survive restarts
 decision_log: /data/decisions.jsonl # one JSON line per push / update / suppress
@@ -82,6 +86,21 @@ engine:
     max_per_hour: 20
     notice: true                 # one "<Group> alerts throttled" push per overflow
 
+  # AI verification: the same LLM call (JSON output) also answers "is there
+  # <label> in this image?" and names what is really there (one of the
+  # configured labels + extra_labels, or none).
+  #   visible            -> push as Frigate said
+  #   not visible, none  -> no push (suppressed_by_ai, logged and counted)
+  #   not visible, other -> relabel: that label's rules and title apply
+  #                         (a label without its own rule below stays silent)
+  #   unsure / timeout / error / unparsable -> push as Frigate said (fail open)
+  # Skipped when Frigate already confirmed the object (recognised face, known plate).
+  ai_verify:
+    mode: enforce                # enforce | log_only (record, still push) | off
+    extra_labels: [dog, cat, deer, raccoon, fox, rabbit, bird, squirrel, bicycle, motorcycle]
+    rechecks: 1                  # an AI-suppressed event may be re-checked this often
+    recheck_score_gain: 0.05     # ...when a new object joins or the snapshot's score rises this much
+
   # Per-label behaviour. Unlisted labels use "*". Only review severity
   # >= min_severity notifies, so detection-level labels (animals, bicycle on
   # most cameras) stay silent until you set min_severity: detection.
@@ -94,13 +113,15 @@ engine:
       throttle: false
       stationary_dedupe: false
       realert_on_move: false
-    package:  {priority: 80, settle_seconds: 2, ai: true}
+    # Every label has ai_verify: true by default; verify_subject phrases the question.
+    package:  {priority: 80, settle_seconds: 2, ai: true, verify_subject: "a package or parcel"}
     amazon:   {priority: 80, settle_seconds: 2}
     ups:      {priority: 80, settle_seconds: 2}
     usps:     {priority: 80, settle_seconds: 2}
     fedex:    {priority: 80, settle_seconds: 2}
     dhl:      {priority: 80, settle_seconds: 2}
-    car:      {priority: 50, settle_seconds: 2, ai: true, require_movement: true}
+    car:      {priority: 50, settle_seconds: 2, ai: true, require_movement: true,
+               verify_subject: "a car or other vehicle"}
     bicycle:  {priority: 40, settle_seconds: 2, require_movement: true}
     "*":      {priority: 10, settle_seconds: 2, ai: true}
     # Example: turn deer on later without code changes

@@ -25,7 +25,8 @@ class OpenAICompatibleDescriber:
             timeout=timeout,
         )
 
-    def build_request(self, prompt: str, images: list[bytes]) -> dict[str, Any]:
+    def build_request(self, prompt: str, images: list[bytes],
+                      schema: dict[str, Any] | None = None) -> dict[str, Any]:
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for image in images:
             encoded = base64.b64encode(image).decode("ascii")
@@ -35,11 +36,15 @@ class OpenAICompatibleDescriber:
                                 "messages": [{"role": "user", "content": content}]}
         if self.max_tokens:
             body["max_tokens"] = self.max_tokens
+        if schema:
+            body["response_format"] = {"type": "json_schema", "json_schema": schema}
         body.update(self.extra_body)
         return body
 
-    async def describe(self, prompt: str, images: list[bytes]) -> str | None:
-        resp = await self._client.post("/chat/completions", json=self.build_request(prompt, images))
+    async def describe(self, prompt: str, images: list[bytes],
+                       schema: dict[str, Any] | None = None) -> str | None:
+        resp = await self._client.post("/chat/completions",
+                                       json=self.build_request(prompt, images, schema))
         resp.raise_for_status()
         data = resp.json()
         choices = data.get("choices") or []

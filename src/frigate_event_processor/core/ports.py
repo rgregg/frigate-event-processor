@@ -38,8 +38,13 @@ class HomeState(Protocol):
 class Notifier(Protocol):
     @property
     def delivers(self) -> bool:
-        """True if send() reaches a phone (False in log-only shadow mode).
-        The engine skips the LLM when nothing would be delivered."""
+        """True if send() reaches a phone (False in log-only shadow mode)."""
+
+    @property
+    def wants_ai(self) -> bool:
+        """Call the LLM for alerts (description + verification). True when
+        delivering; in log-only shadow mode only if shadow.call_llm is set,
+        so the decision log can show what the AI would have done."""
 
     async def send(self, notification: Notification) -> None: ...
 
@@ -50,7 +55,10 @@ class Frigate(Protocol):
 
 
 class Describer(Protocol):
-    async def describe(self, prompt: str, images: list[bytes]) -> str | None: ...
+    async def describe(self, prompt: str, images: list[bytes],
+                       schema: dict[str, Any] | None = None) -> str | None:
+        """Return the model text. ``schema`` (OpenAI ``json_schema`` block)
+        asks for structured JSON output."""
 
 
 class DecisionSink(Protocol):

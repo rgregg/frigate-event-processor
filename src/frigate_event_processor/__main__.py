@@ -88,7 +88,7 @@ def build_engine(settings: Settings) -> tuple[NotificationEngine, list[Any]]:
     if settings.shadow.enabled:
         test = (HomeAssistantNotifier(client, settings.shadow.test_service)
                 if settings.shadow.test_service else None)
-        notifier: Any = ShadowNotifier(test)
+        notifier: Any = ShadowNotifier(test, call_llm=settings.shadow.call_llm)
         logger.warning("SHADOW MODE: notifications are logged%s, not sent to %s",
                        f" and sent to {settings.shadow.test_service}" if test else "", ha.notify_service)
     else:

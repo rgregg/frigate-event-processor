@@ -76,8 +76,9 @@ class FakeHome:
 
 
 class FakeNotifier:
-    def __init__(self, delivers: bool = True) -> None:
+    def __init__(self, delivers: bool = True, wants_ai: bool | None = None) -> None:
         self.delivers = delivers
+        self.wants_ai = delivers if wants_ai is None else wants_ai
         self.sent: list[Any] = []
 
     async def send(self, notification: Any) -> None:
@@ -105,13 +106,19 @@ class FakeDescriber:
     def __init__(self, text: str = "A person walks up to the door.") -> None:
         self.text = text
         self.calls: list[tuple[str, list[bytes]]] = []
+        self.schemas: list[dict[str, Any] | None] = []
+        self.responses: list[str] = []  # consumed first, then ``text``
         self.delay = 0.0  # simulated model time on the virtual clock
         self.clock: VirtualClock | None = None
 
-    async def describe(self, prompt: str, images: list[bytes]) -> str | None:
+    async def describe(self, prompt: str, images: list[bytes],
+                       schema: dict[str, Any] | None = None) -> str | None:
         self.calls.append((prompt, images))
+        self.schemas.append(schema)
         if self.delay and self.clock is not None:
             await self.clock.sleep(self.delay)
+        if self.responses:
+            return self.responses.pop(0)
         return self.text
 
 
@@ -127,10 +134,11 @@ class Sink:
 
 
 class Harness:
-    def __init__(self, config: EngineConfig | None = None, *, delivers: bool = True) -> None:
+    def __init__(self, config: EngineConfig | None = None, *, delivers: bool = True,
+                 wants_ai: bool | None = None) -> None:
         self.clock = VirtualClock(T0)
         self.home = FakeHome()
-        self.notifier = FakeNotifier(delivers)
+        self.notifier = FakeNotifier(delivers, wants_ai)
         self.frigate = FakeFrigate()
         self.llm = FakeDescriber()
         self.llm.clock = self.clock

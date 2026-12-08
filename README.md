@@ -64,6 +64,36 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
   `person-verified`. It counts as `person`, and the title uses the name
   (`Ryan on Front Steps`).
 
+## AI verification
+
+The model is far better at telling what is in a picture than Frigate's
+local detector. The engine therefore makes one LLM call (structured JSON,
+inside the same 5 s budget) that returns the description plus two answers:
+"is there a `<label>` in this image?" and which configured label is really
+the main subject (or `none`).
+
+| model answer | result |
+|---|---|
+| label visible | push as Frigate said |
+| not visible, sees none of the labels | no push (`suppressed_by_ai`, reason, snapshot object and review id logged and counted) |
+| not visible, sees another label (person → deer, car → ups) | relabel: that label's rules (notify, severity, priority, dedupe, throttle) and title apply; both labels are logged. A label without its own rule stays silent (`ai_relabel_silent`) |
+| unsure, contradictory, unparsable, timeout, error | fail open: push as Frigate said |
+
+- **Scope.** Every label is checked (`ai_verify: true` by default, including
+  `*`). `verify_subject` phrases the question per label.
+- **Frigate confirmed.** Verification is skipped when Frigate already
+  confirmed the object (`person-verified` face, known plate sub-label).
+- **Not used up.** An AI-suppressed event can be re-checked
+  `ai_verify.rechecks` times (default 1). A re-check happens when a new
+  object joins the review, or when Frigate's best snapshot of an object
+  improves (top score +0.05).
+- **Modes.** `ai_verify.mode` is `enforce` (default, since the engine runs
+  in shadow mode first), `log_only` (record `would_suppress` /
+  `would_relabel`, still push as Frigate said) or `off`.
+- **Counters.** The health endpoint's `stats` count `ai_checked`,
+  `ai_suppress`, `ai_relabel`, `ai_would_*`, `ai_failed_open`,
+  `ai_skipped_confirmed` and `ai_rechecks`.
+
 ## Notification format (same as the HA automation)
 
 | field | value |
@@ -122,9 +152,12 @@ Each push and update carries `timing`, in seconds:
  The same values are in a `TIMING` log line. In
 log-only shadow mode, `image` and `llm` are 0 with outcome `shadow` because
 no call is made. Set a `test_service` to measure real LLM latency.
+With `shadow.call_llm: true` (the default), shadow mode also calls the LLM,
+so the log shows real latency and every AI suppression or relabel, at one
+call per alert that would have been pushed. Set it to false for a free,
+LLM-less shadow run.
 Set `shadow.test_service: notify.mobile_app_<test_phone>` to also deliver
-the shadow pushes to a test device. The LLM runs only when such a target is
-set. Flip `shadow.enabled: false` (and disable the HA automation) to cut over.
+the shadow pushes to a test device. Flip `shadow.enabled: false` (and disable the HA automation) to cut over.
 
 ### Replay a capture
 
@@ -147,6 +180,7 @@ defaults. Per-label fields:
 | `notify` | true | label may trigger a push |
 | `min_severity` | alert | `alert` or `detection` |
 | `priority` | 10 | person 100, package/carriers 80, car 50, bicycle 40 |
+| `ai_verify` / `verify_subject` | true / "a `<label>`" | ask the model whether the label is really there; phrasing of the question |
 | `settle_seconds` | 2 (person 0) | wait for a better snapshot before the AI call; counts against `alert_budget_seconds` (default 5) |
 | `ai` / `prompt` | true / Frigate's prompts | AI description and its prompt (`{label}`, `{camera}`) |
 | `debounce_seconds` | 0 | optional per-group-per-label safety net |

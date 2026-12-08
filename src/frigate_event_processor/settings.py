@@ -78,6 +78,10 @@ class ShadowSettings:
     # Optional: deliver shadow pushes here instead of nowhere, e.g.
     # notify.mobile_app_test_phone. Never Ryan's real ticker route.
     test_service: str | None = None
+    # Call the LLM in shadow mode even without a test_service, so the
+    # decision log shows AI verification (suppress/relabel) and real latency.
+    # Costs one call per alert that would have been pushed.
+    call_llm: bool = True
 
 
 @dataclass
