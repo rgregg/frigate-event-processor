@@ -69,7 +69,6 @@ class LlmSettings:
     model: str = "openai/gpt-5-mini"
     extra_body: dict[str, Any] = field(default_factory=lambda: {"reasoning": {"effort": "minimal"}})
     max_tokens: int | None = None
-    timeout_seconds: float = 5.0
     max_chars: int = 300
 
 

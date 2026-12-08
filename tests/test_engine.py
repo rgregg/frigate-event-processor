@@ -23,18 +23,22 @@ def test_detection_severity_is_silent():
     run(scenario())
 
 
-def test_person_pushes_immediately_then_one_silent_update_with_ai_text():
+def test_person_push_carries_ai_text_in_the_first_and_only_push():
     async def scenario():
         h = Harness()
+        h.llm.delay = 1.0
         await h.obj(event("p1", "front_door", "person", start=T0, box=PERSON_BOX))
         await h.review("new", review_data("r1", "front_door", start=T0, detections=["p1"],
                                           objects=["person"], zones=["front_walk"]))
-        # Pushed straight away, before any wait.
+        # No settle for person: the LLM is called straight away, nothing is
+        # pushed before the text exists.
+        assert h.notifier.sent == [] and len(h.llm.calls) == 1
+        await h.wait(1.0)
         assert len(h.notifier.sent) == 1
         first = h.notifier.sent[0]
         assert first.passive is False
         assert first.title == "Person on Front Door"
-        assert first.message == "Person detected on Front Door in Front Walk."
+        assert first.message == "A person walks up to the door."
         assert first.data["tag"] == "frigate-r1"
         assert first.data["url"] == "https://frigate.dibbleapps.com/review?id=r1"
         assert first.data["clickAction"] == first.data["url"]
@@ -44,16 +48,12 @@ def test_person_pushes_immediately_then_one_silent_update_with_ai_text():
         assert first.data["actions"][0] == {"action": "SILENCE_porch", "title": "Silence Porch (30m)"}
         assert first.data["actions"][1]["uri"] == first.data["url"]
         assert first.category == "Frigate"
-        assert h.llm.calls == []
+        assert "push" not in first.data  # alerting, not passive
 
         await h.finish()
-        assert len(h.notifier.sent) == 2
-        update = h.notifier.sent[1]
-        assert update.passive is True
-        assert update.data["push"] == {"interruption-level": "passive"}
-        assert update.data["tag"] == "frigate-r1"
-        assert update.message == "A person walks up to the door."
+        assert len(h.notifier.sent) == 1  # no follow-up
         assert len(h.llm.calls) == 1
+        assert h.frigate.snapshots == ["p1"]
         prompt = h.llm.calls[0][0]
         assert "main person" in prompt
     run(scenario())
@@ -71,7 +71,7 @@ def test_review_updates_do_not_repush():
         r3 = dict(r2, end_time=T0 + 20)
         await h.review("end", r3, r2)
         await h.finish()
-        assert [n.passive for n in h.notifier.sent] == [False, True]
+        assert [n.passive for n in h.notifier.sent] == [False]
     run(scenario())
 
 
@@ -85,7 +85,6 @@ def test_verified_person_uses_sub_label_title():
         await h.finish()
         first = h.notifier.sent[0]
         assert first.title == "Ryan on Front Steps"
-        assert first.message == "Person detected on Front Steps."
         assert "Ryan" in h.llm.calls[0][0]
     run(scenario())
 
@@ -148,7 +147,7 @@ def test_parked_car_retracked_is_suppressed_until_it_drives_away():
         await h.obj(event("c2", "carport_side_wide", "car", start=t1, box=[0, 300, 300, 560]))
         await h.finish()
         assert len(h.notifier.sent) == 1
-        assert h.sink.actions()[-1] == ("push", "settled")
+        assert h.sink.actions()[-1] == ("push", "alert")
     run(scenario())
 
 
@@ -201,13 +200,14 @@ def test_person_escalates_a_pending_car_wait_and_replaces_its_tag():
         await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 100, 100]))
         car = review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"])
         await h.review("new", car)
-        await h.wait(2)
-        await h.obj(event("p1", "carport", "person", start=T0 + 2, box=PERSON_BOX))
+        await h.wait(1)
+        await h.obj(event("p1", "carport", "person", start=T0 + 1, box=PERSON_BOX))
         both = review_data("r1", "carport", start=T0, detections=["c1", "p1"], objects=["car", "person"])
         await h.review("update", both, car)
         await h.finish()
-        # Car wait was cancelled; only the person flow pushed (initial + update).
-        assert [n.passive for n in h.notifier.sent] == [False, True]
+        # Car settle was cancelled; only the person flow pushed, once, with text.
+        assert [n.passive for n in h.notifier.sent] == [False]
+        assert h.notifier.sent[0].message == "A person walks up to the door."
         assert {n.data["tag"] for n in h.notifier.sent} == {"frigate-r1"}
     run(scenario())
 
@@ -224,7 +224,7 @@ def test_person_after_car_push_reuses_tag_and_alerts():
         await h.review("update", review_data("r1", "yard_wide", start=T0, detections=["c1", "p1"],
                                              objects=["car", "person"]), car)
         await h.finish()
-        assert [n.passive for n in h.notifier.sent] == [False, False, True]
+        assert [n.passive for n in h.notifier.sent] == [False, False]
         assert {n.data["tag"] for n in h.notifier.sent} == {"frigate-r1"}
     run(scenario())
 
@@ -232,6 +232,7 @@ def test_person_after_car_push_reuses_tag_and_alerts():
 def test_overlapping_reviews_in_a_group_merge_into_one_alert():
     async def scenario():
         h = Harness()
+        h.llm.delay = 1.0  # reviews r2/r3 arrive while the first push is being described
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
         await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
         await h.obj(event("p2", "front_steps", "person", start=T0 + 1, box=PERSON_BOX))
@@ -241,7 +242,8 @@ def test_overlapping_reviews_in_a_group_merge_into_one_alert():
         await h.review("new", review_data("r3", "front_door", start=T0 + 2, detections=["p3"],
                                           objects=["person"]))
         await h.finish()
-        assert [n.passive for n in h.notifier.sent] == [False, True]
+        # They are part of that one push: no fold, no second alert.
+        assert [n.passive for n in h.notifier.sent] == [False]
         assert len(h.engine.incidents) == 1
     run(scenario())
 
@@ -334,7 +336,7 @@ def test_expired_silence_does_not_block():
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
         await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
         await h.finish()
-        assert len(h.notifier.sent) == 2
+        assert len(h.notifier.sent) == 1
     run(scenario())
 
 
@@ -350,14 +352,16 @@ def test_pause_during_wait_drops_push_and_skips_llm():
     run(scenario())
 
 
-def test_silence_pressed_before_person_update_skips_update_and_llm():
+def test_silence_pressed_during_llm_call_drops_the_push():
     async def scenario():
         h = Harness()
+        h.llm.delay = 1.0
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
         await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
         h.home.silenced = {"porch": T0 + 1800}
         await h.finish()
-        assert len(h.notifier.sent) == 1 and h.llm.calls == []
+        assert h.notifier.sent == []
+        assert h.sink.actions() == [("suppress", "silenced")]
     run(scenario())
 
 
@@ -438,7 +442,7 @@ def test_severity_upgrade_from_detection_to_alert_triggers():
 
 def test_detection_level_label_can_be_enabled_by_config():
     async def scenario():
-        cfg = EngineConfig.from_dict({"labels": {"deer": {"min_severity": "detection", "wait_seconds": 5}}})
+        cfg = EngineConfig.from_dict({"labels": {"deer": {"min_severity": "detection", "settle_seconds": 1}}})
         h = Harness(cfg)
         await h.obj(event("d1", "yard_wide", "deer", start=T0, box=[0, 0, 40, 40]))
         await h.review("new", review_data("r1", "yard_wide", start=T0, detections=["d1"],
@@ -546,8 +550,8 @@ def test_rule_defaults_cover_todays_alert_labels():
     cfg = EngineConfig()
     for label in ["person", "car", "package", "amazon", "fedex", "ups", "usps", "bicycle"]:
         assert cfg.rule(label).notify and cfg.rule(label).min_severity == "alert"
-    assert cfg.rule("person").wait_seconds == 0
-    assert cfg.rule("car").wait_seconds > 0 and cfg.rule("car").ai
+    assert cfg.rule("person").settle_seconds == 0
+    assert cfg.rule("car").settle_seconds > 0 and cfg.rule("car").ai
     assert cfg.rule("person").priority > cfg.rule("package").priority > cfg.rule("car").priority
     assert cfg.rule("deer") == cfg.labels["*"]
     assert isinstance(cfg.rule("person-verified"), LabelRule) and cfg.rule("person-verified").priority == 100
@@ -595,65 +599,113 @@ def test_review_after_unpause_in_same_incident_notifies():
 # --------------------------------------------------------------------------
 # Latency-bound defaults, fold-in after the push, timing records
 
-def test_latency_defaults():
+def test_budget_and_settle_defaults():
     from frigate_event_processor.settings import settings_from_dict
     cfg = EngineConfig()
     for label in ["car", "package", "amazon", "ups", "usps", "fedex", "dhl", "bicycle", "deer"]:
-        assert cfg.rule(label).wait_seconds == 3.0, label
-    assert cfg.rule("person").wait_seconds == 0 and cfg.rule("person").update_delay_seconds == 3.0
-    assert cfg.max_delay_seconds == 10.0
+        assert cfg.rule(label).settle_seconds == 2.0, label
+    assert cfg.rule("person").settle_seconds == 0
+    assert cfg.alert_budget_seconds == 5.0
     assert cfg.merge_window_seconds == 30.0
-    assert settings_from_dict({}).llm.timeout_seconds == 5.0
+    custom = settings_from_dict({"engine": {"alert_budget_seconds": 4,
+                                            "labels": {"car": {"settle_seconds": 1}}}}).engine
+    assert custom.alert_budget_seconds == 4.0 and custom.rule("car").settle_seconds == 1.0
+    for removed in ({"labels": {"person": {"update_delay_seconds": 3}}},
+                    {"labels": {"car": {"wait_seconds": 3}}}):
+        try:
+            EngineConfig.from_dict(removed)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{removed} should be rejected")
 
 
-def test_car_push_lands_after_wait_plus_llm_with_timing():
+def test_car_settles_two_seconds_then_pushes_with_text_and_timing():
     async def scenario():
         h = Harness()
         h.llm.delay = 1.0
         await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 100, 100]))
+        await h.wait(0.5)  # engine sees the review 0.5 s after Frigate started it
         await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
-        await h.wait(3.5)
-        assert h.notifier.sent == []
-        await h.wait(0.6)
+        await h.wait(1.9)
+        assert h.llm.calls == []  # still settling
+        await h.wait(0.2)
+        assert len(h.llm.calls) == 1 and h.notifier.sent == []
+        await h.wait(1.0)
         assert len(h.notifier.sent) == 1
+        assert h.notifier.sent[0].message == "A person walks up to the door."  # fake LLM text
         await h.finish()
-        push = [d for d in h.sink.items if d["action"] == "push"][0]
-        t = push["timing"]
-        assert t["wait"] == 3.0 and t["llm"] == 1.0 and t["llm_outcome"] == "ok"
-        assert t["since_review_start"] == 4.0
-        assert "image" in t
+        assert len(h.notifier.sent) == 1
+        t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
+        assert t["budget"] == 5.0 and t["wait"] == 2.0 and t["llm"] == 1.0
+        assert t["llm_outcome"] == "ok"
+        assert t["since_trigger"] == 3.0 and t["since_review_start"] == 3.5
     run(scenario())
 
 
-def test_llm_timeout_sends_push_without_ai_text():
+def test_llm_gets_what_is_left_of_the_budget_then_push_goes_without_text():
     async def scenario():
         h = Harness()
         h.llm.delay = 30.0
         await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 100, 100]))
         await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
-        await h.wait(8.1)  # 3 s wait + 5 s LLM timeout
+        await h.wait(4.9)
+        assert h.notifier.sent == []
+        await h.wait(0.2)  # 2 s settle + 3 s left for the LLM = 5 s
         assert len(h.notifier.sent) == 1
         assert h.notifier.sent[0].message == "Car detected on Carport."
         await h.finish()
+        assert len(h.notifier.sent) == 1  # no follow-up once the text was missed
         t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
-        assert t["llm_outcome"] == "timeout" and t["llm"] == 5.0
-        assert t["since_review_start"] <= 10.0  # within max_delay_seconds
+        assert t["llm_outcome"] == "timeout" and t["llm"] == 3.0 and t["since_trigger"] == 5.0
     run(scenario())
 
 
-def test_person_update_after_three_seconds_and_timing():
+def test_person_budget_is_all_for_the_llm():
     async def scenario():
         h = Harness()
+        h.llm.delay = 4.5
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
         await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
-        await h.wait(2.9)
-        assert len(h.notifier.sent) == 1
-        await h.wait(0.2)
-        assert len(h.notifier.sent) == 2 and h.notifier.sent[1].passive
         await h.finish()
-        push, update = [d for d in h.sink.items if d["action"] in ("push", "update")]
-        assert push["timing"]["since_review_start"] == 0.0
-        assert update["timing"]["wait"] == 3.0 and update["timing"]["llm_outcome"] == "ok"
+        assert [n.message for n in h.notifier.sent] == ["A person walks up to the door."]
+        t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
+        assert t["wait"] == 0.0 and t["llm"] == 4.5 and t["since_trigger"] == 4.5
+    run(scenario())
+
+
+def test_slow_snapshot_eats_into_llm_budget():
+    async def scenario():
+        h = Harness()
+        orig = h.frigate.get_snapshot
+
+        async def slow(event_id):
+            await h.clock.sleep(4.0)
+            return await orig(event_id)
+        h.frigate.get_snapshot = slow  # type: ignore[assignment]
+        h.llm.delay = 2.0
+        await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
+        await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
+        await h.finish()
+        assert h.notifier.sent[0].message == "Person detected on Porch."
+        t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
+        assert t["image"] == 4.0 and t["llm"] == 1.0 and t["llm_outcome"] == "timeout"
+        assert t["since_trigger"] == 5.0
+    run(scenario())
+
+
+def test_budget_is_configurable():
+    async def scenario():
+        cfg = EngineConfig.from_dict({"alert_budget_seconds": 8,
+                                      "labels": {"car": {"settle_seconds": 3}}})
+        h = Harness(cfg)
+        h.llm.delay = 4.5
+        await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 100, 100]))
+        await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
+        await h.finish()
+        assert h.notifier.sent[0].message == "A person walks up to the door."
+        t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
+        assert t["budget"] == 8.0 and t["wait"] == 3.0 and t["since_trigger"] == 7.5
     run(scenario())
 
 
@@ -699,7 +751,7 @@ def test_review_after_end_within_merge_window_folds_and_object_is_then_known():
         await h.review("new", r2)
         await h.review("end", dict(r2, end_time=h.now + 2), r2)
         await h.finish()
-        assert [n.passive for n in h.notifier.sent] == [False, True, True]
+        assert [n.passive for n in h.notifier.sent] == [False, True]
         assert {n.data["tag"] for n in h.notifier.sent} == {"frigate-r1"}
         assert h.sink.actions()[-1] == ("update", "merged")
         # Long after, the same tracked person p2 in a new review is a duplicate.
@@ -712,7 +764,7 @@ def test_review_after_end_within_merge_window_folds_and_object_is_then_known():
     run(scenario())
 
 
-def test_review_joining_during_person_follow_up_is_in_that_update():
+def test_camera_joining_after_person_push_folds_silently():
     async def scenario():
         h = Harness()
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
@@ -722,8 +774,12 @@ def test_review_joining_during_person_follow_up_is_in_that_update():
         await h.review("new", review_data("r2", "front_door", start=h.now, detections=["p2"],
                                           objects=["person"]))
         await h.finish()
-        # Initial push + the 3 s update; r2 was already included, no extra fold.
+        # One alerting push with text, then a silent refresh for the new camera.
         assert [n.passive for n in h.notifier.sent] == [False, True]
+        assert h.notifier.sent[1].message == h.notifier.sent[0].message
+        assert h.notifier.sent[1].data["push"] == {"interruption-level": "passive"}
+        assert len(h.llm.calls) == 1
+        assert h.sink.actions()[-1] == ("update", "merged")
     run(scenario())
 
 

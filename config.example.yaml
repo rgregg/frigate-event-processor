@@ -34,7 +34,6 @@ llm:
   extra_body:
     reasoning:
       effort: minimal
-  timeout_seconds: 5            # measured ~1.0 s median (gpt-5-mini); on timeout the push goes without AI text
   max_chars: 300
 
 shadow:
@@ -66,7 +65,11 @@ engine:
 
   merge_window_seconds: 30       # reviews in a group within this gap join one alert;
                                  # if they arrive after the push they refresh it silently
-  max_delay_seconds: 10          # cap for waiting labels: settle + image + AI call
+  # Every push carries the AI text and goes out within this budget, counted
+  # from when the engine decides to alert: settle + snapshot + AI call. The
+  # AI call gets whatever is left (gpt-5-mini measured ~1.0 s median); if it
+  # runs out the push is sent without text and no follow-up is sent.
+  alert_budget_seconds: 5
 
   dedupe:
     match_iou: 0.5               # new object starting in a parked spot = same object
@@ -86,20 +89,19 @@ engine:
   labels:
     person:
       priority: 100
-      wait_seconds: 0            # push now, then one silent (passive) update
-      update_delay_seconds: 3    # ...with the better picture and AI text
+      settle_seconds: 0          # fetch the snapshot and call the AI straight away
       ai: true
       throttle: false
       stationary_dedupe: false
       realert_on_move: false
-    package:  {priority: 80, wait_seconds: 3, ai: true}
-    amazon:   {priority: 80, wait_seconds: 3}
-    ups:      {priority: 80, wait_seconds: 3}
-    usps:     {priority: 80, wait_seconds: 3}
-    fedex:    {priority: 80, wait_seconds: 3}
-    dhl:      {priority: 80, wait_seconds: 3}
-    car:      {priority: 50, wait_seconds: 3, ai: true, require_movement: true}
-    bicycle:  {priority: 40, wait_seconds: 3, require_movement: true}
-    "*":      {priority: 10, wait_seconds: 3, ai: true}
+    package:  {priority: 80, settle_seconds: 2, ai: true}
+    amazon:   {priority: 80, settle_seconds: 2}
+    ups:      {priority: 80, settle_seconds: 2}
+    usps:     {priority: 80, settle_seconds: 2}
+    fedex:    {priority: 80, settle_seconds: 2}
+    dhl:      {priority: 80, settle_seconds: 2}
+    car:      {priority: 50, settle_seconds: 2, ai: true, require_movement: true}
+    bicycle:  {priority: 40, settle_seconds: 2, require_movement: true}
+    "*":      {priority: 10, settle_seconds: 2, ai: true}
     # Example: turn deer on later without code changes
-    # deer: {min_severity: detection, wait_seconds: 5}
+    # deer: {min_severity: detection, settle_seconds: 2}

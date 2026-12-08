@@ -185,14 +185,14 @@ def test_settings_env_expansion_and_validation(monkeypatch):
         expand_env("${DEFINITELY_NOT_SET_123}")
     settings = settings_from_dict({
         "home_assistant": {"token": "${HA_TOKEN}"},
-        "engine": {"labels": {"car": {"wait_seconds": 20}}, "throttle": {"max_per_hour": 8}},
+        "engine": {"labels": {"car": {"settle_seconds": 1.5}}, "throttle": {"max_per_hour": 8}},
     })
     assert settings.home_assistant.token == "secret"
-    assert settings.engine.rule("car").wait_seconds == 20.0
+    assert settings.engine.rule("car").settle_seconds == 1.5
     assert settings.engine.rule("car").priority == 50  # untouched fields keep defaults
     assert settings.engine.throttle.max_per_hour == 8
     with pytest.raises(ValueError):
-        settings_from_dict({"engine": {"labels": {"car": {"wiat_seconds": 1}}}})
+        settings_from_dict({"engine": {"labels": {"car": {"wait_seconds": 1}}}})
     with pytest.raises(ValueError):
         settings_from_dict({"mqtt": {"hots": "x"}})
 

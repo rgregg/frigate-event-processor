@@ -100,13 +100,15 @@ def build_engine(settings: Settings) -> tuple[NotificationEngine, list[Any]]:
         describer = OpenAICompatibleDescriber(
             base_url=settings.llm.base_url, api_key=settings.llm.api_key,
             model=settings.llm.model, extra_body=settings.llm.extra_body,
-            max_tokens=settings.llm.max_tokens, timeout=settings.llm.timeout_seconds + 5)
+            max_tokens=settings.llm.max_tokens,
+            # The engine enforces the real limit (what is left of the alert budget).
+            timeout=settings.engine.alert_budget_seconds + 5)
         closers.append(describer)
     engine = NotificationEngine(
         settings.engine, clock=RealClock(), home=home, notifier=notifier,
         frigate=frigate, describer=describer,
         decisions=JsonlDecisionLog(settings.decision_log),
-        llm_max_chars=settings.llm.max_chars, llm_timeout=settings.llm.timeout_seconds)
+        llm_max_chars=settings.llm.max_chars)
     return engine, closers
 
 
@@ -193,7 +195,7 @@ async def replay(settings: Settings, path: str) -> NotificationEngine:
                 clock._now = ts  # noqa: SLF001 - start the virtual clock at the capture
             await clock.advance_to(ts)
             await dispatch(engine, prefix, topic, payload)
-    await clock.advance(settings.engine.max_delay_seconds + 60)
+    await clock.advance(settings.engine.alert_budget_seconds + 60)
     await engine.drain()
     return engine
 

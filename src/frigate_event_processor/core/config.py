@@ -57,14 +57,10 @@ class LabelRule:
     min_severity: str = "alert"
     # Higher wins when a review holds several labels (person > package > car).
     priority: int = 10
-    # 0 = push immediately, then replace it silently (iOS passive) once the
-    # better image / AI text is ready. >0 = wait up to this long (less if the
-    # review ends first) and send a single push.
-    wait_seconds: float = 3.0
-    # Immediate mode: delay before the silent follow-up update.
-    update_delay_seconds: float = 3.0
-    # Send the silent follow-up update at all (immediate mode only).
-    update: bool = True
+    # Time to let Frigate find a better snapshot before the AI call (less if
+    # the review ends first). Counts against the alert budget. Every label
+    # sends exactly one alerting push, with the AI text already in it.
+    settle_seconds: float = 2.0
     ai: bool = True
     prompt: str | None = None
     # Safety nets, off/loose by default so distinct events are not hidden.
@@ -86,10 +82,10 @@ class LabelRule:
 
 
 def _default_labels() -> dict[str, LabelRule]:
-    package = LabelRule(priority=80, wait_seconds=3.0, prompt=PACKAGE_PROMPT)
+    package = LabelRule(priority=80, settle_seconds=2.0, prompt=PACKAGE_PROMPT)
     return {
         "person": LabelRule(
-            priority=100, wait_seconds=0.0, update_delay_seconds=3.0,
+            priority=100, settle_seconds=0.0,
             throttle=False, stationary_dedupe=False, realert_on_move=False,
             prompt=PERSON_PROMPT,
         ),
@@ -99,9 +95,9 @@ def _default_labels() -> dict[str, LabelRule]:
         "usps": package,
         "fedex": package,
         "dhl": package,
-        "car": LabelRule(priority=50, wait_seconds=3.0, require_movement=True, prompt=CAR_PROMPT),
-        "bicycle": LabelRule(priority=40, wait_seconds=3.0, require_movement=True),
-        "*": LabelRule(priority=10, wait_seconds=3.0),
+        "car": LabelRule(priority=50, settle_seconds=2.0, require_movement=True, prompt=CAR_PROMPT),
+        "bicycle": LabelRule(priority=40, settle_seconds=2.0, require_movement=True),
+        "*": LabelRule(priority=10, settle_seconds=2.0),
     }
 
 
@@ -131,8 +127,11 @@ class EngineConfig:
     # Reviews in the same group that start while an incident is open (or
     # within this many seconds after it ended) merge into it.
     merge_window_seconds: float = 30.0
-    # Hard cap for non-person waits including the AI call.
-    max_delay_seconds: float = 10.0
+    # Total time from the moment the engine decides to alert (the trigger
+    # review arrives) to the push: settle + snapshot fetch + AI call. The AI
+    # call gets whatever is left; if the budget runs out the push is sent
+    # without AI text and no follow-up is sent.
+    alert_budget_seconds: float = 5.0
     dedupe: DedupeConfig = field(default_factory=DedupeConfig)
     throttle: ThrottleConfig = field(default_factory=ThrottleConfig)
     silence_minutes: int = 30
@@ -178,7 +177,7 @@ class EngineConfig:
             start = labels.get(key, base)
             labels[key] = _rule_from(start, override or {})
         cfg.labels = labels
-        for name in ("merge_window_seconds", "max_delay_seconds", "silence_minutes",
+        for name in ("merge_window_seconds", "alert_budget_seconds", "silence_minutes",
                      "image", "category", "frigate_public_url", "ha_public_url"):
             if name in raw and raw[name] is not None:
                 setattr(cfg, name, type(getattr(cfg, name))(raw[name]))

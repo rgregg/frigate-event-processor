@@ -63,8 +63,8 @@ object's cropped snapshot from Frigate's API, reusing the prompts from
    and right before a send. Frigate's genai runs on its own triggers
    (`tracked_object_end`, `after_significant_updates: 3`) for every object,
    paused or not.
-2. **Timing.** The non-person push waits at most `max_delay_seconds` (10 s)
-   including the call. Frigate's description arrives at object end, often
+2. **Timing.** Every push, person included, carries the text and goes out
+   within `alert_budget_seconds` (5 s) of the trigger, including the call. Frigate's description arrives at object end, often
    after the review ended. The HA automation polled for it for 2 minutes and
    timed out on cars.
 3. **Right object.** The text describes the same object as the picture. The
@@ -97,18 +97,26 @@ turned off if Explore search really is unused.
 
 ## What changed or is new
 
-- **One push per event.** Person: one alerting push, then one passive update
-  (better image + AI text) after 3 s. Other labels: a single push after ≤ 3 s
-  of settling plus the AI call. The call has a 5 s timeout, the total is capped
-  at 10 s, and a timed-out push goes without AI text. On 2026-12-08,
-  gpt-5-mini via OpenRouter measured 0.9–1.55 s model time on a real
-  snapshot (median ≈ 1.0 s, 8 samples), so a car push typically lands about
-  4 s after the review starts.
+- **One push per event, with the AI text in it.** No label sends a first push
+  without text, and there is no follow-up update. The 5 s budget
+  (`alert_budget_seconds`) starts when the engine decides to alert, that is
+  when the triggering review arrives:
+  - Person (`settle_seconds: 0`): snapshot fetch and LLM call start at once.
+  - Other labels (`settle_seconds: 2`): settle up to 2 s for a better snapshot
+    (less if the review ends), then the LLM call.
+
+  The LLM gets whatever budget is left after the settle and the snapshot
+  fetch. If the budget runs out, the push is sent without text and no
+  follow-up is sent. On 2026-12-08, gpt-5-mini via OpenRouter measured
+  0.9–1.55 s model time on a real snapshot (median ≈ 1.0 s, 8 samples). A
+  person push should therefore land about 1–1.5 s after the trigger and a car
+  push about 3–3.5 s after.
 - **Late reviews fold in silently.** A review or camera that joins after the
   push refreshes the same tag passively, with no new LLM call (≤ 3 per
   incident). Its objects are marked as notified, so they stay duplicates later.
-- **Per-push timing** (`wait`, `image`, `llm`, `llm_outcome`,
-  `since_review_start`) is in the decision log and a `TIMING` log line.
+- **Per-push timing** (`budget`, `wait`, `image`, `llm`, `llm_outcome`,
+  `since_trigger`, `since_review_start`) is in the decision log and a
+  `TIMING` log line.
 - **Correct image and text object**, never `detections[-1]`.
 - **Dedupe by identity** instead of the 10-min non-person cooldown and the
   60 s person cooldown. Debounce exists per label (`debounce_seconds`) but
@@ -128,11 +136,11 @@ turned off if Explore search really is unused.
 
 | label | priority | mode | AI | dedupe |
 |---|---|---|---|---|
-| person | 100 | immediate + passive update after 3 s | yes | same tracked object only; throttle-exempt |
-| package, amazon, ups, usps, fedex, dhl | 80 | wait 3 s, single push | yes | same object / parked spot; may be first seen stationary |
-| car | 50 | wait 3 s, single push | yes | parked-spot + must have moved; re-alert on departure |
-| bicycle | 40 | wait 3 s | yes | like car |
-| anything else (`*`) | 10 | wait 3 s | yes | parked spot |
+| person | 100 | no settle; one push with text ≤ 5 s | yes | same tracked object only; throttle-exempt |
+| package, amazon, ups, usps, fedex, dhl | 80 | settle 2 s; one push with text ≤ 5 s | yes | same object / parked spot; may be first seen stationary |
+| car | 50 | settle 2 s; one push with text ≤ 5 s | yes | parked-spot + must have moved; re-alert on departure |
+| bicycle | 40 | settle 2 s | yes | like car |
+| anything else (`*`) | 10 | settle 2 s | yes | parked spot |
 
 Everything notifies only at `alert` severity, so the animals and other
 detection-level labels stay silent. Enable one with e.g.
@@ -156,8 +164,8 @@ detection-level labels stay silent. Enable one with e.g.
 
 ## Testing
 
-`pytest` runs 55 tests. Engine scenarios on Frigate 0.18.3-shaped payloads
-cover every rule above: silence, pause, mid-wait pause, re-decision after unpause, groups, merge, late reviews folded silently after the push (including within the merge window after the end), fold cap, no fold while silenced, LLM timeout fallback, timing records, a new car joining a parked-car incident,
+`pytest` runs 57 tests. Engine scenarios on Frigate 0.18.3-shaped payloads
+cover every rule above: silence, pause, mid-wait pause, re-decision after unpause, groups, merge, late reviews folded silently after the push (including within the merge window after the end), fold cap, no fold while silenced, budget exhaustion (LLM and slow snapshot) without follow-up, configurable budget, person text in the first push, timing records, a new car joining a parked-car incident,
 escalation, parked re-track, departure, throttle notice and roll, debounce,
 detection-level opt-in, shadow without LLM, LLM failure, restart state and
 the API fallback. There are also adapter tests on httpx mock transports and a
@@ -182,10 +190,12 @@ this was written; once one exists, `--replay` runs it end to end.
 4. **carport_side_wide car.** It is in `detections` because of the
    spider-web re-tracking. With parked-spot dedupe it could go back to
    `alerts` once the shadow log shows the dedupe works there.
-5. **Defaults to confirm:** throttle 20/h, merge window 30 s, non-person
-   wait 3 s, person update after 3 s, LLM timeout 5 s, max delay 10 s.
-   If 3 s turns out too short for Frigate's best snapshot on some cameras,
-   the shadow `timing` log will show it, and `wait_seconds` is per label.
+5. **Defaults to confirm:** throttle 20/h, merge window 30 s, alert budget
+   5 s, non-person settle 2 s, person settle 0. A person's snapshot is taken
+   at the first moment, so it may be weaker than a later one. Because there
+   is no follow-up update, that first image is final. If the shadow log shows
+   poor first images, a person `settle_seconds` of 0.5–1 s trades latency for
+   a better image.
 6. **One more update for non-person?** If a better image appears after the
    single push (e.g. the review keeps going), today it is not re-sent. A
    passive second update is easy to enable if wanted.

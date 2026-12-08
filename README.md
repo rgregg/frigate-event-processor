@@ -8,12 +8,13 @@ real-world event**: the right picture plus an AI description, delivered through
 Home Assistant (`ticker.notify` by default). It replaces the "Frigate: Mobile
 Alert Notifications" HA automation.
 
-- One alert per event. A person is pushed immediately, then replaced silently
-  (iOS `interruption-level: passive`) with the better picture and AI text.
-  Other labels wait 3 s (configurable, less if the review ends) and send a
-  single push. The AI call has a 5 s timeout, and the push lands at most 10 s
-  after the review started. If the call times out, the push goes without AI
-  text.
+- One alert per event, with the AI text already in it, within a 5 s budget
+  (`alert_budget_seconds`) counted from when the engine decides to alert.
+  For a person the engine fetches the snapshot and calls the LLM straight
+  away. Other labels first settle about 2 s (`settle_seconds`, less if the
+  review ends) so Frigate can find a better snapshot, then call the LLM. The
+  LLM gets whatever budget is left. If the budget runs out, the push goes
+  without text and no follow-up is sent.
 - Right picture. The image is the tracked object that matches the trigger
   label, preferring new (not parked or already-notified) objects, then the most
   recently started one. Frigate's `detections` list is not in time order, so
@@ -38,8 +39,8 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
                                              │
             gates: paused? silenced? duplicate / parked? debounce? throttle?
                                              │
-           person (wait 0): push now ──► passive update (better image + AI text)
-           others (wait N): settle ≤ N s (or review end) ─► AI text ─► single push
+           person (settle 0): snapshot ─► AI text ─► one push        ┐ within
+           others (settle 2 s, or review end): snapshot ─► AI text ─► one push ┘ 5 s budget
            later review/camera in the same incident ─► silent refresh, same tag
 ```
 
@@ -109,10 +110,16 @@ The health endpoint is `GET :8080/` and returns 200 once MQTT is connected.
 `shadow.enabled: true` sends nothing to `ticker.notify`. Every decision is
 logged and appended to `/data/decisions.jsonl`
 (`{"action": "push|update|suppress", "reason": ..., "title": ..., "image": ..., "timing": ...}`).
-Each push and update carries `timing`, in seconds: `wait` (settle or update
-delay), `image` (snapshot fetch), `llm` (model call), `llm_outcome`
-(`ok`/`timeout`/`error`/`shadow`/...) and `since_review_start` (from Frigate's
-review start to the send). The same values are in a `TIMING` log line. In
+Each push and update carries `timing`, in seconds:
+- `budget`: the alert budget;
+- `wait`: settle time;
+- `image`: snapshot fetch;
+- `llm`: model call;
+- `llm_outcome`: `ok`, `timeout`, `no_budget`, `error`, `shadow`, ...;
+- `since_trigger`: from the engine's decision to alert to the send;
+- `since_review_start`: from Frigate's review start to the send.
+
+ The same values are in a `TIMING` log line. In
 log-only shadow mode, `image` and `llm` are 0 with outcome `shadow` because
 no call is made. Set a `test_service` to measure real LLM latency.
 Set `shadow.test_service: notify.mobile_app_<test_phone>` to also deliver
@@ -140,8 +147,7 @@ defaults. Per-label fields:
 | `notify` | true | label may trigger a push |
 | `min_severity` | alert | `alert` or `detection` |
 | `priority` | 10 | person 100, package/carriers 80, car 50, bicycle 40 |
-| `wait_seconds` | 3 | 0 = push now and update silently; >0 = settle, then one push |
-| `update_delay_seconds` | 3 | delay of the silent update (immediate mode) |
+| `settle_seconds` | 2 (person 0) | wait for a better snapshot before the AI call; counts against `alert_budget_seconds` (default 5) |
 | `ai` / `prompt` | true / Frigate's prompts | AI description and its prompt (`{label}`, `{camera}`) |
 | `debounce_seconds` | 0 | optional per-group-per-label safety net |
 | `throttle` | true | counts toward `throttle.max_per_hour` (person: false) |
