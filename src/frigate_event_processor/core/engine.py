@@ -567,6 +567,15 @@ class NotificationEngine:
             return self._kind_title(normalize_label(own.sub_label), own.label)
         return self._kind_title(push_label, base)
 
+    def _still_vehicle(self, final: str, frigate_label: str, obj: TrackedObject | None) -> bool:
+        """The (possibly relabelled) subject is a vehicle: a vehicle label, or
+        Frigate's own label / a carrier refining it on a vehicle object."""
+        cfg = self.config
+        if cfg.is_vehicle(final):
+            return True
+        on_vehicle = obj is not None and cfg.is_vehicle(obj.label)
+        return on_vehicle and (final == frigate_label or cfg.refines(final, obj.label))
+
     def _check_path(self, incident: Incident, label: str, obj: TrackedObject | None) -> bool:
         camera = (obj.camera if obj else None) or self._review_for(incident, obj).camera
         if not self.config.camera(camera).passby_check:
@@ -612,6 +621,10 @@ class NotificationEngine:
         self.stats["ai_checked"] += 1
         candidates = self.config.ai_candidates()
         verdict = judge(answer, label, candidates, check_path)
+        if verdict.action == "passby" and not self._still_vehicle(verdict.label, label, obj):
+            # Pass-by suppression is only for vehicles: never drop a push the
+            # AI relabelled to a person (or anything else) as "passing".
+            verdict = judge(answer, label, candidates, False)
         info.update(action=verdict.action, why=verdict.reason, label_visible=answer.visible,
                     ai_label=answer.seen_label, ai_reason=answer.reason)
         if check_path:

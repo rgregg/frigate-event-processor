@@ -313,6 +313,34 @@ def test_passby_only_on_configured_cameras_and_vehicles():
     run(scenario())
 
 
+def test_passby_never_suppresses_a_relabel_to_person():
+    async def scenario():
+        h = Harness()
+        h.llm.text = json.dumps({"description": "A person walks along the street.",
+                                 "label_visible": "no", "seen_label": "person", "reason": "",
+                                 "vehicle_path": "passing"})
+        await h.obj(event("c1", "carport_side", "car", start=T0, box=CAR_BOX))
+        await h.review("new", review_data("r1", "carport_side", start=T0, detections=["c1"],
+                                          objects=["car"]))
+        await h.finish()
+        assert [n.title for n in h.notifier.alerts] == ["Person on Carport Side"]
+        assert h.engine.stats["ai_passby"] == 0 and h.engine.stats["ai_relabel"] == 1
+    run(scenario())
+
+
+def test_passby_applies_to_a_relabel_between_vehicles_and_carriers_on_a_car():
+    async def scenario():
+        h = Harness()
+        h.llm.text = json.dumps({"description": "A UPS truck drives past.", "label_visible": "no",
+                                 "seen_label": "ups", "reason": "", "vehicle_path": "passing"})
+        await h.obj(event("c1", "carport_side", "car", start=T0, box=CAR_BOX))
+        await h.review("new", review_data("r1", "carport_side", start=T0, detections=["c1"],
+                                          objects=["car"]))
+        await h.finish()
+        assert h.notifier.alerts == [] and h.engine.stats["ai_passby"] == 1
+    run(scenario())
+
+
 def test_passby_log_only_records_and_pushes():
     async def scenario():
         h = Harness(EngineConfig.from_dict({"ai_verify": {"mode": "log_only"}}))

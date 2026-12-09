@@ -220,12 +220,12 @@ detection-level labels stay silent. Enable one with e.g.
 
 ## Testing
 
-`pytest` runs 109 tests. 26 are for AI verification: parsing, judging,
+`pytest` runs 111 tests. 26 are for AI verification: parsing, judging,
 suppress, relabel to configured and unconfigured labels, fail-open paths,
-confirmed skips, bounded re-checks, and log-only and off modes. 22 are for the
+confirmed skips, bounded re-checks, and log-only and off modes. 24 are for the
 shadow-evaluation fixes: one alert per incident, the person-after-vehicle
 exception, no re-alert on movement, titles and sub-labels, AI refinement,
-pass-by suppress, fail-open, log-only and camera scope, and location in the
+pass-by suppress (never for a relabel to a person), fail-open, log-only and camera scope, and location in the
 prompt. 5 more cover the slow-Frigate image fallback and the AI floor. Engine scenarios on Frigate 0.18.3-shaped payloads
 cover every rule above: silence, pause, mid-wait pause, re-decision after unpause, groups, merge, late reviews folded silently after the push (including within the merge window after the end), fold cap, no fold while silenced, budget exhaustion (LLM and slow snapshot) without follow-up, configurable budget, person text in the first push, timing records, a new car joining a parked-car incident,
 escalation, parked re-track, departure, throttle notice and roll, debounce,
