@@ -22,17 +22,27 @@ class FrigateClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def get_snapshot(self, event_id: str) -> bytes | None:
-        """Best snapshot so far (cropped to the object, no bounding box)."""
+    async def get_snapshot(self, event_id: str, crop: bool = True) -> bytes | None:
+        """Best snapshot so far, no bounding box; cropped to the object unless
+        ``crop`` is False (the whole frame, e.g. to see the street)."""
         resp = await self._client.get(
             f"/api/events/{event_id}/snapshot.jpg",
-            params={"crop": 1, "bbox": 0, "timestamp": 0,
+            params={"crop": int(crop), "bbox": 0, "timestamp": 0,
                     "height": self.snapshot_height, "quality": 80},
         )
+        return self._image(resp)
+
+    async def get_thumbnail(self, event_id: str) -> bytes | None:
+        """Small thumbnail Frigate keeps for the object (fallback when the
+        snapshot is slow)."""
+        return self._image(await self._client.get(f"/api/events/{event_id}/thumbnail.jpg"))
+
+    @staticmethod
+    def _image(resp: httpx.Response) -> bytes | None:
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
-        return resp.content
+        return resp.content or None
 
     async def aclose(self) -> None:
         await self._client.aclose()

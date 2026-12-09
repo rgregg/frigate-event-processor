@@ -39,8 +39,10 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
                                              │
             gates: paused? silenced? duplicate / parked? debounce? throttle?
                                              │
-           person (settle 0): snapshot ─► AI text ─► one push        ┐ within
-           others (settle 2 s, or review end): snapshot ─► AI text ─► one push ┘ 5 s budget
+           person (settle 0): image ─► AI text ─► one push        ┐ within
+           others (settle 2 s, or review end): image ─► AI text ─► one push ┘ 5 s budget
+           higher label later in the incident ─► silent update, same tag
+             (except the first person after a vehicle alert: alerts)
            later review/camera in the same incident ─► silent refresh, same tag
 ```
 
@@ -48,9 +50,23 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
   detection-severity reviews stay silent. Per-camera label filtering stays in
   Frigate's `review.alerts.labels`. A review that Frigate upgrades from
   detection to alert triggers when it is upgraded.
-- **Escalation.** An incident runs once per priority level. A person (priority
-  100) appearing in a car incident (50) pushes again, interrupting with the
-  same tag, even if the car was suppressed. More cars do not.
+- **One alert per incident.** Only the incident's first push alerts. A
+  higher-priority label that shows up later (package after a car) updates the
+  same notification silently: passive, same tag, with its own AI text. The one
+  exception is the old HA rule: the first person joining an incident that
+  alerted for a vehicle (`vehicle_labels`) alerts
+  (`person_alerts_after_vehicle: true`). If nothing has been pushed yet (the
+  car was parked and suppressed), a person is simply the first alert.
+- **Movement.** Inside an incident that already pushed, an object moving never
+  re-alerts. A parked object that drives off later shows up in a new review,
+  which is a new incident and alerts when the object has left its parked spot.
+- **Slow Frigate.** The snapshot gets `frigate_timeout_seconds` (1 s). The
+  thumbnail is fetched in parallel, and the first image available within
+  `image_timeout_seconds` (1.5 s) goes to the AI. The AI gets what is left
+  of the 5 s budget but at least `ai_min_seconds` (2.5 s), so a slow Frigate
+  makes a push land at about 6 s with text instead of at 5 s without.
+  `timing.image_source` and the `image_thumbnail` counter show when it
+  happened.
 - **Late arrivals.** A review or camera that joins the incident after its push
   (while it is still open, or within the 30 s merge window after it ended)
   refreshes the same notification silently. The refresh keeps the tag, is
@@ -63,6 +79,13 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
 - **Recognised objects.** Frigate reports a recognised face as
   `person-verified`. It counts as `person`, and the title uses the name
   (`Ryan on Front Steps`).
+- **Titles.** The title comes from the label that caused this push, never a
+  list (`Car on Carport`, not `Car, Usps on Carport`). A sub-label (face name,
+  known plate such as `Rivian R1S`) is used as-is, and only on its own
+  object's push, so a person next to a known car is still `Person on Carport`.
+  Carrier logos on a vehicle read `USPS van`. The AI text also uses each
+  camera's `location` words (see `cameras`), so a carport is not called a
+  porch or deck.
 
 ## AI verification
 
@@ -77,7 +100,15 @@ the main subject (or `none`).
 | label visible | push as Frigate said |
 | not visible, sees none of the labels | no push (`suppressed_by_ai`, reason, snapshot object and review id logged and counted) |
 | not visible, sees another label (person → deer, car → ups) | relabel: that label's rules (notify, severity, priority, dedupe, throttle) and title apply; both labels are logged. A label without its own rule stays silent (`ai_relabel_silent`) |
+| label visible, names a more specific label (car → usps) | push with Frigate's label rules; title from the AI label (`USPS van on Carport Side`) |
+| vehicle just passing on the street (cameras with `passby_check`) | no push (`suppressed_passby`), counted as `ai_passby` |
 | unsure, contradictory, unparsable, timeout, error | fail open: push as Frigate said |
+
+- **Street pass-bys.** On cameras with `passby_check` (carport_side and
+  carport_side_wide by default), the call also asks whether the vehicle is
+  entering, leaving, parked, or just passing on the public street, and gets
+  the whole frame instead of the crop. Only a confident `passing` answer
+  suppresses; `unsure` or no answer pushes.
 
 - **Scope.** Every label is checked (`ai_verify: true` by default, including
   `*`). `verify_subject` phrases the question per label.
@@ -92,14 +123,14 @@ the main subject (or `none`).
   `would_relabel`, still push as Frigate said) or `off`.
 - **Counters.** The health endpoint's `stats` count `ai_checked`,
   `ai_suppress`, `ai_relabel`, `ai_would_*`, `ai_failed_open`,
-  `ai_skipped_confirmed` and `ai_rechecks`.
+  `ai_skipped_confirmed`, `ai_rechecks`, `ai_passby` and `ai_would_passby`.
 
 ## Notification format (same as the HA automation)
 
 | field | value |
 |---|---|
-| title | sub-labels if any, else objects: `Car, Person on Carport` |
-| message | AI text, else `<Objects> detected on <Camera> in <Zones>.` |
+| title | `<Subject> on <Camera>`: the pushing label (`Person`, `USPS van`) or its object's own sub-label as-is (`Rivian R1S`) |
+| message | AI text, else `<Subject> detected on <Camera> in <Zones>.` |
 | `data.tag` | `frigate-<review_id>`, fixed for the whole incident |
 | `data.url` / `clickAction` | `https://frigate.dibbleapps.com/review?id=<review_id>` |
 | `data.image` | `https://ha.dibbleapps.com/api/frigate/notifications/<object_id>/snapshot.jpg?cb=<ts>` (`review_preview.gif` if no object is known yet) |
@@ -182,12 +213,21 @@ defaults. Per-label fields:
 | `priority` | 10 | person 100, package/carriers 80, car 50, bicycle 40 |
 | `ai_verify` / `verify_subject` | true / "a `<label>`" | ask the model whether the label is really there; phrasing of the question |
 | `settle_seconds` | 2 (person 0) | wait for a better snapshot before the AI call; counts against `alert_budget_seconds` (default 5) |
-| `ai` / `prompt` | true / Frigate's prompts | AI description and its prompt (`{label}`, `{camera}`) |
+| `ai` / `prompt` | true / Frigate's prompts | AI description and its prompt (`{label}`, `{camera}`, `{location}`) |
+| `title` / `vehicle_title` / `refines` | title-cased label; carriers `USPS` / `USPS van` / `[car, truck, package]` | names in titles; a carrier the AI sees on a car refines the title |
 | `debounce_seconds` | 0 | optional per-group-per-label safety net |
 | `throttle` | true | counts toward `throttle.max_per_hour` (person: false) |
 | `stationary_dedupe` | true | ignore a re-tracked object in a known parked spot (person: false) |
-| `realert_on_move` | true | alert again when a notified object leaves its spot (person: false) |
+| `realert_on_move` | true | a notified object that leaves its spot can alert again in a later incident (person: false) |
 | `require_movement` | false | ignore objects stationary where first seen (car, bicycle: true) |
+
+Per-camera fields (`engine.cameras.<camera>`, merged over the defaults for
+the house's cameras):
+
+| field | default | meaning |
+|---|---|---|
+| `location` | a short description per camera | where the camera looks; added to the AI prompt so places are named correctly |
+| `passby_check` | true for carport_side, carport_side_wide | ask the AI whether a vehicle is just passing on the street, and suppress pass-bys |
 
 ## Code layout
 

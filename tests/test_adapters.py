@@ -87,8 +87,8 @@ def test_silence_until_attribute_as_json_text():
 def _note():
     cfg = EngineConfig(frigate_public_url="https://frigate.dibbleapps.com",
                        ha_public_url="https://ha.dibbleapps.com")
-    content = AlertContent(review_id="r1", key="porch", camera="porch", labels=["person"],
-                           sub_labels=[], zones=[], start_time=T0, image_object_id="p1")
+    content = AlertContent(review_id="r1", key="porch", camera="porch", subject="Person",
+                           zones=[], start_time=T0, image_object_id="p1")
     return build_alert(cfg, content, now=T0)
 
 
@@ -136,7 +136,9 @@ def test_frigate_client_paths():
         seen.append(str(request.url))
         if request.url.path.endswith("snapshot.jpg"):
             return httpx.Response(200, content=b"jpg")
-        if request.url.path.endswith("/missing"):
+        if request.url.path.endswith("thumbnail.jpg"):
+            return httpx.Response(200, content=b"thumb")
+        if "/missing" in request.url.path:
             return httpx.Response(404)
         return httpx.Response(200, json={"id": "e1", "label": "car"})
 
@@ -146,9 +148,13 @@ def test_frigate_client_paths():
         assert (await client.get_event("e1"))["label"] == "car"
         assert await client.get_event("missing") is None
         assert await client.get_snapshot("e1") == b"jpg"
+        assert await client.get_snapshot("e1", crop=False) == b"jpg"
+        assert await client.get_thumbnail("e1") == b"thumb"
     run(scenario())
     assert seen[0] == "http://frigate:5000/api/events/e1"
     assert seen[2].startswith("http://frigate:5000/api/events/e1/snapshot.jpg?crop=1&bbox=0")
+    assert seen[3].startswith("http://frigate:5000/api/events/e1/snapshot.jpg?crop=0&bbox=0")
+    assert seen[4] == "http://frigate:5000/api/events/e1/thumbnail.jpg"
 
 
 def test_llm_request_shape_and_response():

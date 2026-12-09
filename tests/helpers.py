@@ -93,13 +93,31 @@ class FakeFrigate:
     def __init__(self) -> None:
         self.events: dict[str, dict[str, Any]] = {}
         self.snapshots: list[str] = []
+        self.thumbnails: list[str] = []
+        self.crops: list[bool] = []
+        # Simulated Frigate API time on the virtual clock (slow Frigate).
+        self.snapshot_delay = 0.0
+        self.thumbnail_delay = 0.0
+        self.snapshot_error: Exception | None = None
+        self.clock: VirtualClock | None = None
 
     async def get_event(self, event_id: str) -> dict[str, Any] | None:
         return self.events.get(event_id)
 
-    async def get_snapshot(self, event_id: str) -> bytes | None:
+    async def get_snapshot(self, event_id: str, crop: bool = True) -> bytes | None:
         self.snapshots.append(event_id)
+        self.crops.append(crop)
+        if self.snapshot_delay and self.clock is not None:
+            await self.clock.sleep(self.snapshot_delay)
+        if self.snapshot_error is not None:
+            raise self.snapshot_error
         return b"\xff\xd8jpeg-" + event_id.encode()
+
+    async def get_thumbnail(self, event_id: str) -> bytes | None:
+        self.thumbnails.append(event_id)
+        if self.thumbnail_delay and self.clock is not None:
+            await self.clock.sleep(self.thumbnail_delay)
+        return b"\xff\xd8thumb-" + event_id.encode()
 
 
 class FakeDescriber:
@@ -140,6 +158,7 @@ class Harness:
         self.home = FakeHome()
         self.notifier = FakeNotifier(delivers, wants_ai)
         self.frigate = FakeFrigate()
+        self.frigate.clock = self.clock
         self.llm = FakeDescriber()
         self.llm.clock = self.clock
         self.sink = Sink()

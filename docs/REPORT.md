@@ -22,8 +22,10 @@ the idea of reviews and camera groups, both of which are in the new design.
   pushes of an incident share one tag, `frigate-<first pushed review id>`.
 - **Trigger label.** The trigger label is the highest `priority` label that
   may notify at the review's severity. Each priority level is decided once per
-  incident: a person joining a car incident escalates it, and more cars do
-  not.
+  incident, and only the incident's first push alerts. A higher label later in
+  the incident updates the same notification silently. The exception is the
+  first person joining an incident that alerted for a vehicle: that push
+  alerts. More cars do nothing.
 - **Gates** (in order): paused → silenced → dedupe → debounce → throttle. The
   LLM call comes after the gates and only if the notifier delivers. Pause and
   silence are re-checked before the LLM call and before every send.
@@ -85,7 +87,7 @@ turned off if Explore search really is unused.
 |---|---|
 | `frigate/reviews`, severity == alert only | `min_severity: alert` per label (default for all) |
 | fire on new alert | yes; also on detection→alert upgrade (HA missed it) |
-| fire when a person is newly added to an alert | generalised: any higher-priority label escalates, person included |
+| fire when a person is newly added to an alert | kept: the first person after a vehicle alert alerts; any other higher label updates silently |
 | camera groups carport/porch/yard; ungrouped key = camera | `engine.groups`, same lists |
 | global pause `input_boolean.camerapushnotifications` | read from HA, must be `on` |
 | silence button `SILENCE_<key>` → `sensor.frigate_silenced_cameras.until` | read from HA; the HA silence automation stays |
@@ -96,6 +98,39 @@ turned off if Explore search really is unused.
 | person 60 s cooldown / non-person 10 min cooldown / 8 per hour | replaced (see below) |
 
 ## What changed or is new
+
+### Fixes from the 2026-12-08 shadow evaluation
+
+- **One alerting push per incident.** The USPS delivery would have buzzed
+  three times (car, USPS after the van moved, person). Later labels now update
+  the same notification silently. Only the first person after a vehicle alert
+  alerts (`person_alerts_after_vehicle`). Movement inside an incident that
+  already pushed never re-alerts; a parked object leaving later starts a new
+  incident.
+- **Titles.** A title comes from the label that caused the push, with no
+  lumped `Car, Usps` titles. Sub-labels are used as-is (`Rivian R1S`, not
+  `Rivianr1S`) and only on their own object's push, so the person next to the
+  Rivian is `Person on Carport`. When the AI confirms a car and names a
+  carrier, the title says `USPS van on Carport Side`, while car's rules still
+  decide (`refines`).
+- **Slow snapshots.** All 3 budget misses were snapshot fetches of
+  2.5–4.0 s (the Frigate VM is short on memory). The snapshot now gets 1 s
+  (`frigate_timeout_seconds`), the thumbnail is fetched in parallel, and the
+  first image within 1.5 s goes to the AI. The AI gets at least 2.5 s
+  (`ai_min_seconds`), so in the worst case a push lands at about 6 s with
+  text. The object lookup API uses the same 1 s timeout.
+- **Street pass-bys.** On `carport_side` and `carport_side_wide`
+  (`cameras.<cam>.passby_check`), the AI is also asked whether the vehicle is
+  entering, leaving, parked or just passing on the street, and is sent the
+  whole frame. A confident `passing` suppresses the push (`suppressed_passby`);
+  anything else pushes. This would have removed the 4 carport_side pushes
+  between 4:52 and 5:38 pm, provided the model sees them as clearly on the
+  street.
+- **Location words.** Each camera has a plain-language `location` that goes
+  into the prompt ("the carport, the covered parking area beside the
+  house"), with an instruction not to name places that are not in view.
+
+### Earlier changes
 
 - **AI checks Frigate's label and can overrule it.** The one LLM call (JSON
   schema output, same 5 s budget) returns the description, whether the
@@ -123,9 +158,9 @@ turned off if Explore search really is unused.
   - Other labels (`settle_seconds: 2`): settle up to 2 s for a better snapshot
     (less if the review ends), then the LLM call.
 
-  The LLM gets whatever budget is left after the settle and the snapshot
-  fetch. If the budget runs out, the push is sent without text and no
-  follow-up is sent. On 2026-12-08, gpt-5-mini via OpenRouter measured
+  The LLM gets whatever budget is left after the settle and the image fetch,
+  but at least 2.5 s (see above). Without an answer the push is sent without
+  text and no follow-up is sent. On 2026-12-08, gpt-5-mini via OpenRouter measured
   0.9–1.55 s model time on a real snapshot (median ≈ 1.0 s, 8 samples). A
   person push should therefore land about 1–1.5 s after the trigger and a car
   push about 3–3.5 s after.
@@ -185,9 +220,13 @@ detection-level labels stay silent. Enable one with e.g.
 
 ## Testing
 
-`pytest` runs 83 tests (26 for AI verification: parsing, judging, suppress,
-relabel to configured and unconfigured labels, fail-open paths, confirmed
-skips, bounded re-checks, log-only and off modes). Engine scenarios on Frigate 0.18.3-shaped payloads
+`pytest` runs 109 tests. 26 are for AI verification: parsing, judging,
+suppress, relabel to configured and unconfigured labels, fail-open paths,
+confirmed skips, bounded re-checks, and log-only and off modes. 22 are for the
+shadow-evaluation fixes: one alert per incident, the person-after-vehicle
+exception, no re-alert on movement, titles and sub-labels, AI refinement,
+pass-by suppress, fail-open, log-only and camera scope, and location in the
+prompt. 5 more cover the slow-Frigate image fallback and the AI floor. Engine scenarios on Frigate 0.18.3-shaped payloads
 cover every rule above: silence, pause, mid-wait pause, re-decision after unpause, groups, merge, late reviews folded silently after the push (including within the merge window after the end), fold cap, no fold while silenced, budget exhaustion (LLM and slow snapshot) without follow-up, configurable budget, person text in the first push, timing records, a new car joining a parked-car incident,
 escalation, parked re-track, departure, throttle notice and roll, debounce,
 detection-level opt-in, shadow without LLM, LLM failure, restart state and
@@ -228,3 +267,11 @@ this was written; once one exists, `--replay` runs it end to end.
    name (`ai_verify.extra_labels`: common animals, bicycle, motorcycle) and one
    re-check per suppressed event. If the shadow log shows wrong suppressions,
    switch to `ai_verify.mode: log_only` before cut-over.
+8. **Camera locations.** The default `location` texts are guesses from the
+   camera names (e.g. "the side of the carport, looking down the driveway
+   toward the street"). Please correct any that are wrong in
+   `engine.cameras`; they steer the AI's wording.
+9. **Pass-by check from one still.** The model judges entering vs passing
+   from one uncropped frame. If the shadow log shows real arrivals marked
+   `passing` (or pass-bys still pushing), the Frigate-side fix (require the
+   driveway zone for car alerts on carport_side) is the more reliable option.

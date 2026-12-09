@@ -18,6 +18,39 @@ DEFAULT_GROUPS: dict[str, list[str]] = {
     "yard": ["yard_wide", "side_yard", "side_yard_back", "yard_north"],
 }
 
+# Labels treated as vehicles: a person joining an incident that so far only
+# alerted for one of these still alerts (the old HA "person added" rule), and
+# the street pass-by check applies to them.
+DEFAULT_VEHICLE_LABELS = ("car", "truck", "bus", "motorcycle", "bicycle", "boat")
+
+
+@dataclass(frozen=True)
+class CameraConfig:
+    # Plain-language place the camera shows; goes into the AI prompt so the
+    # description uses the right words (a carport is not a "porch" or "deck").
+    location: str | None = None
+    # Ask the AI whether a vehicle is entering/leaving the property or just
+    # passing on the street, and suppress pass-bys (fails open).
+    passby_check: bool = False
+
+
+DEFAULT_CAMERAS: dict[str, CameraConfig] = {
+    "carport": CameraConfig("the carport, the covered parking area beside the house"),
+    "carport_side": CameraConfig(
+        "the side of the carport, looking down the driveway toward the street",
+        passby_check=True),
+    "carport_side_wide": CameraConfig(
+        "a wide view of the driveway and carport, with the street in the background",
+        passby_check=True),
+    "porch": CameraConfig("the front porch by the front door"),
+    "front_steps": CameraConfig("the front steps leading up to the porch"),
+    "front_door": CameraConfig("the front door, looking out over the porch"),
+    "yard_wide": CameraConfig("a wide view of the yard"),
+    "side_yard": CameraConfig("the side yard beside the house"),
+    "side_yard_back": CameraConfig("the back part of the side yard"),
+    "yard_north": CameraConfig("the north end of the yard"),
+}
+
 # Prompts carried over from Frigate's objects.genai config (frigate.yml).
 GENERIC_PROMPT = (
     "Describe the {label} from the {camera} security camera in one or two short "
@@ -70,6 +103,14 @@ class LabelRule:
     # How the question names the label ("is there <subject> in this image?").
     # Default: "a <label>".
     verify_subject: str | None = None
+    # Name used in titles ("USPS"); default: the label title-cased.
+    title: str | None = None
+    # Title when the AI says a vehicle is really this label ("USPS van").
+    vehicle_title: str | None = None
+    # Labels this one is a more specific kind of (usps refines car/package):
+    # when the AI confirms the Frigate label but names this one, the title
+    # uses it while the Frigate label's rules still decide.
+    refines: tuple[str, ...] = ()
     # Safety nets, off/loose by default so distinct events are not hidden.
     debounce_seconds: float = 0.0
     throttle: bool = True  # counts toward the per-group hourly cap
@@ -94,7 +135,9 @@ def _default_labels() -> dict[str, LabelRule]:
 
     def carrier(name: str) -> LabelRule:
         # Frigate's carrier labels are logo attributes (on a van, a box or a uniform).
-        return replace(package, verify_subject=f"a {name} delivery (logo on a package, vehicle or uniform)")
+        return replace(package, verify_subject=f"a {name} delivery (logo on a package, vehicle or uniform)",
+                       title=name, vehicle_title=f"{name} van",
+                       refines=("car", "truck", "package"))
 
     return {
         "person": LabelRule(
@@ -166,6 +209,20 @@ class EngineConfig:
     dedupe: DedupeConfig = field(default_factory=DedupeConfig)
     throttle: ThrottleConfig = field(default_factory=ThrottleConfig)
     ai_verify: AiVerifyConfig = field(default_factory=AiVerifyConfig)
+    cameras: dict[str, CameraConfig] = field(default_factory=lambda: dict(DEFAULT_CAMERAS))
+    vehicle_labels: tuple[str, ...] = DEFAULT_VEHICLE_LABELS
+    # Inside an open incident only the first push alerts; later labels update
+    # it silently. Exception: the first person joining an incident whose
+    # alert was for a vehicle alerts again (the old HA rule).
+    person_alerts_after_vehicle: bool = True
+    # Frigate API calls in the alert path (snapshot, object lookup). A slow
+    # Frigate must not eat the AI's time: after this the thumbnail is used.
+    frigate_timeout_seconds: float = 1.0
+    # Longest wait for any image (snapshot or thumbnail) before the AI call.
+    image_timeout_seconds: float = 1.5
+    # The AI call always gets at least this long, even if the push then lands
+    # after alert_budget_seconds.
+    ai_min_seconds: float = 2.5
     silence_minutes: int = 30
     # Image the phone shows: snapshot.jpg | thumbnail.jpg (per tracked object)
     image: str = "snapshot.jpg"
@@ -184,6 +241,23 @@ class EngineConfig:
     def key_for(self, camera: str) -> str:
         """Silence/throttle key: the camera group, else the camera itself."""
         return self.group_for(camera) or camera
+
+    def camera(self, name: str) -> CameraConfig:
+        return self.cameras.get(name) or CameraConfig()
+
+    def is_vehicle(self, label: str | None) -> bool:
+        return bool(label) and normalize_label(label) in self.vehicle_labels
+
+    def label_title(self, label: str) -> str:
+        """Display name of a label: its rule's ``title``, else title-cased."""
+        rule = self.explicit_rule(label)
+        if rule is not None and rule.title:
+            return rule.title
+        return label.replace("_", " ").title()
+
+    def refines(self, specific: str, base: str) -> bool:
+        rule = self.explicit_rule(specific)
+        return rule is not None and normalize_label(base) in rule.refines
 
     def explicit_rule(self, label: str) -> LabelRule | None:
         """The label's own rule, or None if it would fall back to "*"."""
@@ -219,10 +293,21 @@ class EngineConfig:
             start = labels.get(key, base)
             labels[key] = _rule_from(start, override or {})
         cfg.labels = labels
+        if raw.get("cameras") is not None:
+            cameras = dict(DEFAULT_CAMERAS)
+            for name, values in raw["cameras"].items():
+                cameras[str(name)] = _dc_from(cameras.get(str(name), CameraConfig()), values or {})
+            cfg.cameras = cameras
+        if raw.get("vehicle_labels") is not None:
+            cfg.vehicle_labels = tuple(normalize_label(x) for x in raw["vehicle_labels"])
         for name in ("merge_window_seconds", "alert_budget_seconds", "silence_minutes",
+                     "person_alerts_after_vehicle", "frigate_timeout_seconds",
+                     "image_timeout_seconds", "ai_min_seconds",
                      "image", "category", "frigate_public_url", "ha_public_url"):
             if name in raw and raw[name] is not None:
-                setattr(cfg, name, type(getattr(cfg, name))(raw[name]))
+                current = getattr(cfg, name)
+                value = raw[name]
+                setattr(cfg, name, value if isinstance(current, bool) else type(current)(value))
         if raw.get("dedupe"):
             cfg.dedupe = _dc_from(DedupeConfig(), raw["dedupe"])
         if raw.get("throttle") is not None:
@@ -250,6 +335,9 @@ def _dc_from(instance: Any, values: dict[str, Any]) -> Any:
             coerced[key] = value
         elif isinstance(current, bool):
             coerced[key] = bool(value)
+        elif isinstance(current, tuple):
+            items = [value] if isinstance(value, str) else list(value)
+            coerced[key] = tuple(normalize_label(str(x)) for x in items)
         else:
             coerced[key] = type(current)(value)
     return replace(instance, **coerced)

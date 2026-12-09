@@ -188,7 +188,7 @@ def test_person_added_to_suppressed_car_review_escalates():
         both = review_data("r1", "carport", start=T0, detections=["c1", "p1"], objects=["car", "person"])
         await h.review("update", both, car)
         assert len(h.notifier.sent) == 1
-        assert h.notifier.sent[0].title == "Car, Person on Carport"
+        assert h.notifier.sent[0].title == "Person on Carport"
         assert "/notifications/p1/" in h.notifier.sent[0].data["image"]
         await h.finish()
     run(scenario())
@@ -674,23 +674,77 @@ def test_person_budget_is_all_for_the_llm():
     run(scenario())
 
 
-def test_slow_snapshot_eats_into_llm_budget():
+def test_slow_snapshot_falls_back_to_the_thumbnail_after_one_second():
     async def scenario():
         h = Harness()
-        orig = h.frigate.get_snapshot
-
-        async def slow(event_id):
-            await h.clock.sleep(4.0)
-            return await orig(event_id)
-        h.frigate.get_snapshot = slow  # type: ignore[assignment]
+        h.frigate.snapshot_delay = 4.0  # Frigate out of memory: snapshot API crawls
         h.llm.delay = 2.0
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
         await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
         await h.finish()
+        assert h.notifier.sent[0].message == "A person walks up to the door."
+        assert h.llm.calls[0][1] == [b"\xff\xd8thumb-p1"]
+        t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
+        assert t["image"] == 1.0 and t["image_source"] == "thumbnail"
+        assert t["llm_outcome"] == "ok" and t["since_trigger"] == 3.0
+        assert h.engine.stats["image_thumbnail"] == 1
+    run(scenario())
+
+
+def test_fast_snapshot_is_preferred_over_the_thumbnail():
+    async def scenario():
+        h = Harness()
+        await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
+        await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
+        await h.finish()
+        assert h.llm.calls[0][1] == [b"\xff\xd8jpeg-p1"]
+        t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
+        assert t["image_source"] == "snapshot" and t["image"] == 0.0
+    run(scenario())
+
+
+def test_failed_snapshot_uses_the_thumbnail_at_once():
+    async def scenario():
+        h = Harness()
+        h.frigate.snapshot_error = RuntimeError("502")
+        await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
+        await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
+        await h.finish()
+        t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
+        assert t["image_source"] == "thumbnail" and t["image"] == 0.0
+    run(scenario())
+
+
+def test_ai_gets_a_floor_when_frigate_is_slow():
+    async def scenario():
+        h = Harness()
+        h.frigate.snapshot_delay = 4.0
+        h.frigate.thumbnail_delay = 1.2  # first image at 1.2 s
+        h.llm.delay = 2.4
+        await h.obj(event("c1", "carport", "car", start=T0, box=[0, 0, 100, 100]))
+        await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
+        await h.finish()
+        # settle 2 + image 1.2 leaves 1.8 s of the 5 s budget; the AI still
+        # gets its 2.5 s floor, so the push lands at 5.6 s with the text.
+        assert h.notifier.sent[0].message == "A person walks up to the door."
+        t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
+        assert t["image"] == 1.2 and t["llm"] == 2.4 and t["llm_outcome"] == "ok"
+        assert t["since_trigger"] == 5.6
+    run(scenario())
+
+
+def test_no_image_within_the_image_timeout_pushes_without_text():
+    async def scenario():
+        h = Harness()
+        h.frigate.snapshot_delay = 9.0
+        h.frigate.thumbnail_delay = 9.0
+        await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
+        await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
+        await h.finish()
+        assert h.llm.calls == []
         assert h.notifier.sent[0].message == "Person detected on Porch."
         t = [d for d in h.sink.items if d["action"] == "push"][0]["timing"]
-        assert t["image"] == 4.0 and t["llm"] == 1.0 and t["llm_outcome"] == "timeout"
-        assert t["since_trigger"] == 5.0
+        assert t["image"] == 1.5 and t["llm_outcome"] == "no_image" and t["since_trigger"] == 1.5
     run(scenario())
 
 

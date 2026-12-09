@@ -67,13 +67,42 @@ engine:
     porch: [porch, front_steps, front_door]
     yard: [yard_wide, side_yard, side_yard_back, yard_north]
 
+  # Plain-language place each camera shows; it goes into the AI prompt so a
+  # carport is not described as a "porch" or "deck". passby_check asks the AI
+  # whether a vehicle is entering/leaving the property or just passing on the
+  # street, and suppresses pass-bys (needs ai_verify; fails open). Listed
+  # cameras are merged over these shipped defaults:
+  cameras:
+    carport:           {location: "the carport, the covered parking area beside the house"}
+    carport_side:      {location: "the side of the carport, looking down the driveway toward the street",
+                        passby_check: true}
+    carport_side_wide: {location: "a wide view of the driveway and carport, with the street in the background",
+                        passby_check: true}
+    porch:             {location: "the front porch by the front door"}
+    front_steps:       {location: "the front steps leading up to the porch"}
+    front_door:        {location: "the front door, looking out over the porch"}
+    yard_wide:         {location: "a wide view of the yard"}
+    side_yard:         {location: "the side yard beside the house"}
+    side_yard_back:    {location: "the back part of the side yard"}
+    yard_north:        {location: "the north end of the yard"}
+
   merge_window_seconds: 30       # reviews in a group within this gap join one alert;
                                  # if they arrive after the push they refresh it silently
-  # Every push carries the AI text and goes out within this budget, counted
-  # from when the engine decides to alert: settle + snapshot + AI call. The
-  # AI call gets whatever is left (gpt-5-mini measured ~1.0 s median); if it
-  # runs out the push is sent without text and no follow-up is sent.
+  # Only the first push of an incident alerts; a higher-priority label later
+  # in it updates the same notification silently (new AI text, same tag).
+  # Exception: the first person joining an incident that alerted for a vehicle.
+  person_alerts_after_vehicle: true
+  vehicle_labels: [car, truck, bus, motorcycle, bicycle, boat]
+  # Every push carries the AI text and should go out within this budget,
+  # counted from when the engine decides to alert: settle + image + AI call.
   alert_budget_seconds: 5
+  # Frigate API calls in the alert path (snapshot, object lookup). If the
+  # snapshot takes longer, the thumbnail (fetched in parallel) is used.
+  frigate_timeout_seconds: 1.0
+  image_timeout_seconds: 1.5     # longest wait for any image; without one, no AI text
+  # The AI call gets what is left of the budget but at least this long, so a
+  # slow Frigate can make a push land at ~6 s instead of losing its text.
+  ai_min_seconds: 2.5
 
   dedupe:
     match_iou: 0.5               # new object starting in a parked spot = same object
@@ -94,6 +123,8 @@ engine:
   #   not visible, other -> relabel: that label's rules and title apply
   #                         (a label without its own rule below stays silent)
   #   unsure / timeout / error / unparsable -> push as Frigate said (fail open)
+  #   visible, more specific label (car -> usps) -> title "USPS van", car's rules
+  #   vehicle passing on the street (cameras.*.passby_check) -> no push (suppressed_passby)
   # Skipped when Frigate already confirmed the object (recognised face, known plate).
   ai_verify:
     mode: enforce                # enforce | log_only (record, still push) | off
@@ -115,11 +146,13 @@ engine:
       realert_on_move: false
     # Every label has ai_verify: true by default; verify_subject phrases the question.
     package:  {priority: 80, settle_seconds: 2, ai: true, verify_subject: "a package or parcel"}
+    # Carriers also have title ("USPS"), vehicle_title ("USPS van", used when
+    # the logo is on a vehicle) and refines: [car, truck, package].
     amazon:   {priority: 80, settle_seconds: 2}
     ups:      {priority: 80, settle_seconds: 2}
     usps:     {priority: 80, settle_seconds: 2}
     fedex:    {priority: 80, settle_seconds: 2}
-    dhl:      {priority: 80, settle_seconds: 2}
+    dhl:      {priority: 80, settle_seconds: 2, title: DHL, vehicle_title: DHL van}
     car:      {priority: 50, settle_seconds: 2, ai: true, require_movement: true,
                verify_subject: "a car or other vehicle"}
     bicycle:  {priority: 40, settle_seconds: 2, require_movement: true}

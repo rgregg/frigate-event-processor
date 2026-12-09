@@ -8,9 +8,18 @@ from .config import GENERIC_PROMPT, LabelRule
 from .notification import title_case
 
 
-def build_prompt(rule: LabelRule, label: str, camera: str, sub_labels: list[str]) -> str:
+def build_prompt(rule: LabelRule, label: str, camera: str, sub_labels: list[str],
+                 location: str | None = None) -> str:
     template = rule.prompt or GENERIC_PROMPT
-    prompt = template.replace("{label}", label).replace("{camera}", title_case(camera))
+    place = location or title_case(camera)
+    prompt = (template.replace("{label}", label).replace("{camera}", title_case(camera))
+              .replace("{location}", place))
+    if location:
+        prompt += (
+            f" This camera shows {location}. Use these words for where things are, "
+            "and do not name places that are not part of this view (such as a porch, "
+            "deck or garage if the view has none)."
+        )
     if sub_labels:
         prompt += (
             " Frigate has identified: " + ", ".join(sub_labels)

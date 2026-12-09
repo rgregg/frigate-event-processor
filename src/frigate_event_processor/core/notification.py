@@ -65,8 +65,10 @@ class AlertContent:
     review_id: str
     key: str
     camera: str
-    labels: list[str]
-    sub_labels: list[str]
+    # Who/what the push is about, already display-ready: the label that caused
+    # this push ("Person", "USPS van") or its own object's sub-label as-is
+    # ("Rivian R1S").
+    subject: str
     zones: list[str]
     start_time: float
     image_object_id: str | None
@@ -75,17 +77,12 @@ class AlertContent:
     tag_review_id: str = ""
 
 
-def objects_display(labels: list[str]) -> str:
-    return ", ".join(title_case(label) for label in sorted(dict.fromkeys(labels)))
-
-
 def build_title(content: AlertContent) -> str:
-    who = ", ".join(title_case(s) for s in content.sub_labels) if content.sub_labels else objects_display(content.labels)
-    return f"{who} on {title_case(content.camera)}"
+    return f"{content.subject} on {title_case(content.camera)}"
 
 
 def build_message(content: AlertContent) -> str:
-    message = f"{objects_display(content.labels)} detected on {title_case(content.camera)}"
+    message = f"{content.subject} detected on {title_case(content.camera)}"
     if content.zones:
         message += " in " + ", ".join(title_case(z) for z in content.zones)
     return message + "."
