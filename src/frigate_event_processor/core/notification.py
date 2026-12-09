@@ -55,9 +55,18 @@ class Notification:
         return str(self.data.get("tag", ""))
 
     def service_payload(self) -> dict[str, Any]:
-        """Body for ``ticker.notify`` (category/title/message/data)."""
-        return {"category": self.category, "title": self.title,
-                "message": self.message, "data": self.data}
+        """Body for ``ticker.notify`` (category/title/message/data).
+
+        Ticker passes ``data`` through to ``notify.mobile_app_*`` unchanged
+        (it only fills in keys that are missing), but a category whose
+        default is *critical* would overwrite ``push.interruption-level``.
+        Silent updates therefore also send ``critical: false``.
+        """
+        payload: dict[str, Any] = {"category": self.category, "title": self.title,
+                                   "message": self.message, "data": self.data}
+        if self.passive:
+            payload["critical"] = False
+        return payload
 
 
 @dataclass
@@ -75,10 +84,12 @@ class AlertContent:
     # Review id that keys the notification tag; stays fixed for the incident
     # so every later push replaces the first one.
     tag_review_id: str = ""
+    # Where, when it differs from the camera ("Front Door, then Carport").
+    place: str | None = None
 
 
 def build_title(content: AlertContent) -> str:
-    return f"{content.subject} on {title_case(content.camera)}"
+    return f"{content.subject} on {content.place or title_case(content.camera)}"
 
 
 def build_message(content: AlertContent) -> str:
@@ -120,7 +131,7 @@ def build_alert(
     }
     if passive:
         # Replaces the earlier push without sound or banner on iOS.
-        data["push"] = {"interruption-level": "passive"}
+        data["push"] = {"interruption-level": "passive", "sound": "none"}
     return Notification(
         title=build_title(content),
         message=description or build_message(content),

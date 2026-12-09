@@ -111,6 +111,35 @@ def test_notifier_posts_ticker_payload():
     assert "category" not in seen[1][1]
 
 
+def test_silent_update_payload_survives_ticker_and_plain_notify():
+    """A same-tag resend with push.interruption-level passive and sound none
+    replaces the notification silently on iOS. Ticker copies data through
+    to notify.mobile_app_* unchanged, but a critical category default would
+    overwrite interruption-level, so passive updates also send critical: false."""
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json=[])
+
+    cfg = EngineConfig()
+    content = AlertContent(review_id="r2", key="porch", camera="porch", subject="Person",
+                           zones=[], start_time=T0, image_object_id="p2", tag_review_id="r1")
+    update = build_alert(cfg, content, now=T0, passive=True)
+
+    async def scenario():
+        await HomeAssistantNotifier(_ha(handler), "ticker.notify").send(update)
+        await HomeAssistantNotifier(_ha(handler), "notify.mobile_app_test").send(update)
+        await HomeAssistantNotifier(_ha(handler), "ticker.notify").send(_note())
+    run(scenario())
+    ticker, plain, alert = seen
+    assert ticker["data"]["tag"] == "frigate-r1"
+    assert ticker["data"]["push"] == {"interruption-level": "passive", "sound": "none"}
+    assert ticker["critical"] is False
+    assert plain["data"]["push"] == ticker["data"]["push"] and "critical" not in plain
+    assert "push" not in alert["data"] and "critical" not in alert  # alerts keep category default
+
+
 def test_shadow_notifier_only_delivers_to_test_target():
     seen = []
 

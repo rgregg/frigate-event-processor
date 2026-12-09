@@ -252,9 +252,13 @@ def test_different_groups_do_not_merge():
     async def scenario():
         h = Harness()
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
-        await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
-        await h.obj(event("p2", "side_yard", "person", start=T0, box=PERSON_BOX))
-        await h.review("new", review_data("r2", "side_yard", start=T0, detections=["p2"], objects=["person"]))
+        r1 = review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"])
+        await h.review("new", r1)
+        await h.review("end", dict(r1, end_time=T0 + 5), r1)
+        await h.wait(200)  # past the house-wide person thread window
+        await h.obj(event("p2", "side_yard", "person", start=h.now, box=PERSON_BOX))
+        await h.review("new", review_data("r2", "side_yard", start=h.now, detections=["p2"],
+                                          objects=["person"]))
         await h.finish()
         alerts = [n for n in h.notifier.sent if not n.passive]
         assert {n.data["tag"] for n in alerts} == {"frigate-r1", "frigate-r2"}
@@ -831,7 +835,7 @@ def test_camera_joining_after_person_push_folds_silently():
         # One alerting push with text, then a silent refresh for the new camera.
         assert [n.passive for n in h.notifier.sent] == [False, True]
         assert h.notifier.sent[1].message == h.notifier.sent[0].message
-        assert h.notifier.sent[1].data["push"] == {"interruption-level": "passive"}
+        assert h.notifier.sent[1].data["push"] == {"interruption-level": "passive", "sound": "none"}
         assert len(h.llm.calls) == 1
         assert h.sink.actions()[-1] == ("update", "merged")
     run(scenario())

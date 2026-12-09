@@ -57,6 +57,16 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
   alerted for a vehicle (`vehicle_labels`) alerts
   (`person_alerts_after_vehicle: true`). If nothing has been pushed yet (the
   car was parked and suppressed), a person is simply the first alert.
+- **One person, one alert, house-wide.** Groups only merge cameras that
+  overlap, but a person walks from the front door to the carport. A person
+  push while another incident pushed a person who was last seen at most
+  `person_thread_seconds` (120 s) ago, in any group, does not alert. It
+  updates that notification silently, with the new image and text and a
+  trail: `Person on Front Door, then Carport`. This also covers the
+  vehicle exception: the driver alerts once, and then their walk to the
+  porch merges. A person review that is still open counts as "seen now",
+  for at most 10 min. The other group's pause and silence still apply. Set
+  the window to 0 to turn this off.
 - **Movement.** Inside an incident that already pushed, an object moving never
   re-alerts. A parked object that drives off later shows up in a new review,
   which is a new incident and alerts when the object has left its parked spot.
@@ -137,7 +147,7 @@ the main subject (or `none`).
 | `data.when` | review start time |
 | actions | `SILENCE_<key>` "Silence <Group> (30m)", `URI` "View in Frigate" |
 | category | `Frigate` |
-| updates | `data.push.interruption-level: passive` |
+| updates | `data.push: {interruption-level: passive, sound: none}` and `critical: false` (Ticker would otherwise apply a critical category default); same tag, so the phone replaces the notification silently |
 | throttle notice | `<Group> alerts throttled`, tag `frigate-throttle-<key>` |
 
 ## Pause and silence

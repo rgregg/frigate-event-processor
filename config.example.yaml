@@ -92,6 +92,10 @@ engine:
   # in it updates the same notification silently (new AI text, same tag).
   # Exception: the first person joining an incident that alerted for a vehicle.
   person_alerts_after_vehicle: true
+  # People are followed house-wide: a person push while another incident (any
+  # group) pushed a person last seen at most this long ago updates that
+  # notification silently ("Person on Front Door, then Carport"). 0 = off.
+  person_thread_seconds: 120
   vehicle_labels: [car, truck, bus, motorcycle, bicycle, boat]
   # Every push carries the AI text and should go out within this budget,
   # counted from when the engine decides to alert: settle + image + AI call.

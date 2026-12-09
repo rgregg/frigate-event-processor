@@ -130,6 +130,39 @@ turned off if Explore search really is unused.
   into the prompt ("the carport, the covered parking area beside the
   house"), with an instruction not to name places that are not in view.
 
+### Fix from the 2026-12-09 shadow log: one person, one alert
+
+That day had 24 alerting pushes for about 11 real moments. Merging worked
+inside a camera group (15 silent merges) but not across groups: a person
+walking from the front door (porch group) to the carport (carport group)
+alerted in each. People are now followed house-wide. A person push while
+another incident pushed a person last seen at most 120 s ago
+(`person_thread_seconds`) updates that notification silently and adds the
+place: `Person on Front Door, then Carport`.
+
+Why 120 s: in the log, the longest gap inside one walk was 76 s between
+review starts (22:49:31 carport → 22:50:47 back on the porch), and measured
+from the end of the earlier review it is shorter. The shortest gap between
+moments Ryan counts as separate was about 5.3 min between starts
+(22:50:53 → 22:56:11), and 7.5 min from 21:53:32 to 22:01:06. 120 s after
+the last activity covers every walk with margin, and stays well clear of
+separate events unless a review runs for more than about 3 minutes.
+
+The whole day is replayed in `tests/test_person_thread.py`, assuming a 30 s
+review length because the log has no end times. It gives **16 alerts
+instead of 24**:
+- 6 car alerts;
+- 2 driver alerts (the vehicle exception at 17:11 and 21:52);
+- 8 person alerts (16:20, 16:38, 16:45, 22:01, 22:13, 22:49, 22:56, 23:45).
+
+The second person push of each walk becomes a silent update.
+
+There is no cheap, reliable signal that a second person is a different
+person. Tracked-object ids differ on every camera, and the AI only sees one
+image. A possible later refinement is to treat two person objects active
+*at the same time* in different groups as two people. It was not done,
+because review overlap during an ordinary walk would trigger it.
+
 ### Earlier changes
 
 - **AI checks Frigate's label and can overrule it.** The one LLM call (JSON
@@ -220,7 +253,7 @@ detection-level labels stay silent. Enable one with e.g.
 
 ## Testing
 
-`pytest` runs 111 tests. 26 are for AI verification: parsing, judging,
+`pytest` runs 123 tests (11 replay the 2026-12-09 person walks). 26 are for AI verification: parsing, judging,
 suppress, relabel to configured and unconfigured labels, fail-open paths,
 confirmed skips, bounded re-checks, and log-only and off modes. 24 are for the
 shadow-evaluation fixes: one alert per incident, the person-after-vehicle

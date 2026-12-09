@@ -24,6 +24,10 @@ it, while more cars do not:
 * a higher-priority label later in the incident updates the same
   notification silently (passive, same tag, new AI text). Only the first
   person joining an incident that alerted for a vehicle alerts again;
+* people are tracked house-wide: a person push while another incident (any
+  group) pushed a person within ``person_thread_seconds`` of its last person
+  activity updates that notification silently ("Person on Front Door, then
+  Carport") instead of alerting;
 * reviews/cameras that join after the push refresh it silently (passive,
   same tag, no new LLM call).
 
@@ -47,7 +51,7 @@ from .dedupe import DedupeRegistry, Verdict
 from .limits import Debounce, Throttle
 from .models import Review, ReviewMessage, TrackedObject, normalize_label
 from .notification import (AlertContent, Notification, build_alert,
-                           build_throttle_notice, select_object)
+                           build_throttle_notice, select_object, title_case)
 from .ports import Clock, DecisionSink, Describer, Frigate, HomeState, Notifier
 from .prompts import build_prompt, clean_description
 
@@ -64,6 +68,9 @@ AI_SUPPRESSION_REASON = {"suppress": "suppressed_by_ai", "passby": "suppressed_p
                          "relabel": "ai_relabel_silent"}
 # Silent refreshes of one notification when later reviews/cameras join it.
 MAX_FOLD_UPDATES = 3
+# An un-ended person review keeps the house-wide person thread open at most
+# this long after it started.
+PERSON_ONGOING_MAX_SECONDS = 600.0
 
 
 @dataclass
@@ -118,6 +125,11 @@ class Incident:
     # has alerted (only the first person after a vehicle alert alerts again).
     first_alert_label: str | None = None
     person_alerted: bool = False
+    # House-wide person thread: a person was pushed here (alerting or not);
+    # where the person was first pushed; title place when they moved on.
+    person_pushed: bool = False
+    person_origin: str | None = None
+    place: str | None = None
     ai_rechecks_left: int | None = None
     ai_checked_scores: dict[str, float] = field(default_factory=dict)
     fold_pending: bool = False
@@ -133,6 +145,15 @@ class Incident:
         if not self.all_ended:
             return True
         return self.last_end is not None and now - self.last_end <= merge_window
+
+    def person_activity(self, now: float) -> float | None:
+        """Last moment a person was seen in this incident: now while a review
+        is ongoing, but at most PERSON_ONGOING_MAX_SECONDS after it started
+        (a lost "end" message must not keep the thread open forever)."""
+        times = [min(now, r.start_time + PERSON_ONGOING_MAX_SECONDS) if r.end_time is None
+                 else r.end_time
+                 for r in self.reviews.values() if "person" in r.objects]
+        return max(times) if times else None
 
     def busy(self) -> bool:
         return self.task is not None and not self.task.done()
@@ -393,9 +414,29 @@ class NotificationEngine:
             return "silenced"
         return None
 
+    def _person_thread(self, incident: Incident) -> Incident | None:
+        """Another incident (any camera group) that pushed a person who was
+        last seen at most ``person_thread_seconds`` ago: the same person
+        walking on, so this push joins that notification."""
+        window = self.config.person_thread_seconds
+        if window <= 0:
+            return None
+        now = self.clock.now()
+        best: tuple[float, Incident] | None = None
+        for other in self.incidents:
+            if other is incident or not other.person_pushed or other.tag_review_id is None:
+                continue
+            seen = other.person_activity(now)
+            if seen is not None and now - seen <= window and (best is None or seen > best[0]):
+                best = (seen, other)
+        return best[1] if best else None
+
     def _alerting(self, incident: Incident, label: str) -> bool:
         """Only the incident's first push alerts; later ones update it
-        silently, except the first person after a vehicle alert."""
+        silently, except the first person after a vehicle alert. A person
+        already pushed elsewhere in the house moments ago never alerts again."""
+        if normalize_label(label) == "person" and self._person_thread(incident) is not None:
+            return False
         if incident.notified_priority is None:
             return True
         return (self.config.person_alerts_after_vehicle
@@ -514,15 +555,30 @@ class NotificationEngine:
             incident.notified_priority = max(incident.notified_priority or 0, push_rule.priority)
             incident.notified_label = label  # objects are still matched by Frigate's label
             incident.subject = self._subject(label, push_label, chosen, ai)
+            is_person = normalize_label(push_label) == "person"
+            thread = self._person_thread(incident) if is_person and not alerting else None
+            here = title_case(self._review_for(incident, chosen).camera)
             if alerting:
                 incident.first_alert_label = incident.first_alert_label or label
-                incident.person_alerted |= normalize_label(push_label) == "person"
+                incident.person_alerted |= is_person
+            if thread is not None and incident.tag_review_id is None:
+                # Same person walking on: join that notification (its tag).
+                incident.tag_review_id = thread.tag_review_id
+                incident.first_push_at = now
+                logger.info("Person on %s joins the person thread of incident %s", here, thread.id)
             if incident.tag_review_id is None:
                 incident.tag_review_id = self._review_for(incident, chosen).id
                 incident.first_push_at = now
+            if is_person and incident.person_origin is None:
+                incident.person_origin = (thread.person_origin if thread is not None else None) or here
+            if thread is not None:
+                origin = incident.person_origin
+                incident.place = f"{origin}, then {here}" if origin != here else None
+            incident.person_pushed |= is_person
+            reason = "alert" if alerting else ("person_thread" if thread is not None else "escalated")
             await self._push(incident, label, chosen, description, passive=not alerting,
-                             reason="alert" if alerting else "escalated",
-                             timing=timing, started=start, ai=ai)
+                             reason=reason, timing=timing, started=start, ai=ai,
+                             **({"thread": thread.id} if thread is not None else {}))
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - one bad event must not kill the engine
@@ -868,12 +924,13 @@ class NotificationEngine:
             start_time=min(r.start_time for r in incident.reviews.values()),
             image_object_id=obj.id if obj else None,
             tag_review_id=incident.tag_review_id or review.id,
+            place=incident.place,
         )
 
     async def _push(self, incident: Incident, label: str, obj: TrackedObject | None,
                     description: str | None, *, passive: bool, reason: str,
                     timing: Timing | None = None, started: float | None = None,
-                    ai: dict[str, Any] | None = None) -> None:
+                    ai: dict[str, Any] | None = None, **extra: Any) -> None:
         note = build_alert(self.config, self._content(incident, label, obj),
                            now=self.clock.now(), description=description, passive=passive)
         incident.image_object_id = obj.id if obj else None
@@ -889,7 +946,7 @@ class NotificationEngine:
         self._record(incident, label, "update" if passive else "push", reason,
                      notification=note, image_object=obj.id if obj else None,
                      described=description is not None, timing=timing_dict,
-                     **({"ai": ai} if ai else {}))
+                     **({"ai": ai} if ai else {}), **extra)
         logger.info("TIMING %s %s tag=%s since_trigger=%s since_review_start=%.2fs "
                     "settle=%.2fs image=%.2fs llm=%.2fs (%s) budget=%.1fs",
                     "update" if passive else "push", reason, note.tag,

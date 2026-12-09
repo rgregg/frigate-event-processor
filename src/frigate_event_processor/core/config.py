@@ -215,6 +215,11 @@ class EngineConfig:
     # it silently. Exception: the first person joining an incident whose
     # alert was for a vehicle alerts again (the old HA rule).
     person_alerts_after_vehicle: bool = True
+    # House-wide person thread: a person push while another incident (any
+    # camera group) pushed a person whose last person activity was at most
+    # this long ago updates that notification silently instead of alerting
+    # ("Person on Front Door, then Carport"). 0 turns it off.
+    person_thread_seconds: float = 120.0
     # Frigate API calls in the alert path (snapshot, object lookup). A slow
     # Frigate must not eat the AI's time: after this the thumbnail is used.
     frigate_timeout_seconds: float = 1.0
@@ -301,7 +306,8 @@ class EngineConfig:
         if raw.get("vehicle_labels") is not None:
             cfg.vehicle_labels = tuple(normalize_label(x) for x in raw["vehicle_labels"])
         for name in ("merge_window_seconds", "alert_budget_seconds", "silence_minutes",
-                     "person_alerts_after_vehicle", "frigate_timeout_seconds",
+                     "person_alerts_after_vehicle", "person_thread_seconds",
+                     "frigate_timeout_seconds",
                      "image_timeout_seconds", "ai_min_seconds",
                      "image", "category", "frigate_public_url", "ha_public_url"):
             if name in raw and raw[name] is not None:
