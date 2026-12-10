@@ -97,16 +97,16 @@ engine:
   # notification silently ("Person on Front Door, then Carport"). 0 = off.
   person_thread_seconds: 120
   vehicle_labels: [car, truck, bus, motorcycle, bicycle, boat]
-  # Every push carries the AI text and should go out within this budget,
-  # counted from when the engine decides to alert: settle + image + AI call.
-  alert_budget_seconds: 5
-  # Frigate API calls in the alert path (snapshot, object lookup). If the
-  # snapshot takes longer, the thumbnail (fetched in parallel) is used.
+  # Push first, update passively: the alert goes out at once with the label,
+  # camera and this image (the HA proxy serves it; the engine does not wait
+  # for it). Snapshot + AI text follow as one silent update on the same tag.
+  first_image: thumbnail.jpg
+  max_updates_per_incident: 6    # silent updates per incident (AI text, escalations, folds)
+  # Frigate API calls for the AI image and object lookup. If the snapshot
+  # takes longer, the thumbnail (fetched in parallel) is used.
   frigate_timeout_seconds: 1.0
   image_timeout_seconds: 1.5     # longest wait for any image; without one, no AI text
-  # The AI call gets what is left of the budget but at least this long, so a
-  # slow Frigate can make a push land at ~6 s instead of losing its text.
-  ai_min_seconds: 2.5
+  ai_timeout_seconds: 8          # AI call; on timeout the alert keeps the snapshot, no text
 
   dedupe:
     match_iou: 0.5               # new object starting in a parked spot = same object
@@ -122,18 +122,19 @@ engine:
   # AI verification: the same LLM call (JSON output) also answers "is there
   # <label> in this image?" and names what is really there (one of the
   # configured labels + extra_labels, or none).
-  #   visible            -> push as Frigate said
-  #   not visible, none  -> no push (suppressed_by_ai, logged and counted)
-  #   not visible, other -> relabel: that label's rules and title apply
-  #                         (a label without its own rule below stays silent)
-  #   unsure / timeout / error / unparsable -> push as Frigate said (fail open)
+  #   visible            -> silent update with the AI text
+  #   not visible, none  -> retract: clear the alert (suppressed_by_ai, logged and counted)
+  #   not visible, other -> relabel: silent update with that label's title
+  #                         (a label without its own rule below is retracted)
+  #   unsure / timeout / error / unparsable -> the alert stays (fail open)
   #   visible, more specific label (car -> usps) -> title "USPS van", car's rules
-  #   vehicle passing on the street (cameras.*.passby_check) -> no push (suppressed_passby)
+  #   vehicle passing on the street (cameras.*.passby_check) -> retract (suppressed_passby)
+  # Silent updates (escalations, person thread, re-checks) ask the AI first.
   # Skipped when Frigate already confirmed the object (recognised face, known plate).
   ai_verify:
     mode: enforce                # enforce | log_only (record, still push) | off
     extra_labels: [dog, cat, deer, raccoon, fox, rabbit, bird, squirrel, bicycle, motorcycle]
-    rechecks: 1                  # an AI-suppressed event may be re-checked this often
+    rechecks: 1                  # an AI-retracted event may be re-checked this often
     recheck_score_gain: 0.05     # ...when a new object joins or the snapshot's score rises this much
 
   # Per-label behaviour. Unlisted labels use "*". Only review severity
@@ -143,7 +144,7 @@ engine:
   labels:
     person:
       priority: 100
-      settle_seconds: 0          # fetch the snapshot and call the AI straight away
+      settle_seconds: 0          # fetch the snapshot and call the AI right after the alert
       ai: true
       throttle: false
       stationary_dedupe: false

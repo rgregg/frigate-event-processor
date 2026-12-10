@@ -15,12 +15,12 @@ it, while more cars do not:
 
 * gates, in order: global pause -> silenced key -> dedupe by identity (same
   tracked object, parked re-detection) -> debounce -> hourly throttle;
-* one alerting push per incident, with the AI text already in it, within
-  ``alert_budget_seconds`` (default 5 s) of the trigger: settle for the
-  label's ``settle_seconds`` (person 0, others 2 s) for a better snapshot,
-  fetch it (the thumbnail if Frigate is slow), call the LLM with what is left
-  of the budget but at least ``ai_min_seconds``. Without an answer the push
-  goes without text and no follow-up is sent;
+* one alerting push per incident, sent as soon as it triggers with what is
+  ready (Frigate's label, the thumbnail). Silent updates on the same tag
+  follow: the snapshot after the label's ``settle_seconds`` (person 0,
+  others 2 s), then the AI text (image: the snapshot, the thumbnail if
+  Frigate is slow). If the AI vetoes the alert it is retracted
+  (``clear_notification`` on the tag);
 * a higher-priority label later in the incident updates the same
   notification silently (passive, same tag, new AI text). Only the first
   person joining an incident that alerted for a vehicle alerts again;
@@ -85,16 +85,15 @@ class Timing:
     """Where the time went for one push (seconds); logged and recorded so a
     shadow run shows real latency."""
 
-    budget: float = 0.0
     wait: float = 0.0
     image: float = 0.0
     llm: float = 0.0
-    # ok|timeout|error|empty|no_image|off|shadow|blocked|skipped
+    # ok|timeout|error|empty|no_image|off|shadow|blocked|skipped|pending
     llm_outcome: str = "skipped"
     image_source: str | None = None  # snapshot | thumbnail
 
     def as_dict(self, since_review_start: float, since_trigger: float | None) -> dict[str, Any]:
-        return {"budget": self.budget, "wait": round(self.wait, 3),
+        return {"wait": round(self.wait, 3),
                 "image": round(self.image, 3), "image_source": self.image_source,
                 "llm": round(self.llm, 3),
                 "llm_outcome": self.llm_outcome,
@@ -133,6 +132,8 @@ class Incident:
     ai_rechecks_left: int | None = None
     ai_checked_scores: dict[str, float] = field(default_factory=dict)
     fold_pending: bool = False
+    updates: int = 0  # silent updates sent (capped)
+    marked_ids: set[str] = field(default_factory=set)  # dedupe marks of the last push
     task: asyncio.Task | None = None
     task_priority: int | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -216,7 +217,7 @@ class NotificationEngine:
             "ai_checked": 0, "ai_suppress": 0, "ai_relabel": 0,
             "ai_would_suppress": 0, "ai_would_relabel": 0,
             "ai_failed_open": 0, "ai_skipped_confirmed": 0, "ai_rechecks": 0,
-            "ai_passby": 0, "ai_would_passby": 0, "image_thumbnail": 0,
+            "ai_passby": 0, "ai_would_passby": 0, "image_thumbnail": 0, "retracted": 0,
         }
 
     # ================================================================ inputs
@@ -487,15 +488,26 @@ class NotificationEngine:
                             await t
 
     async def _process(self, incident: Incident, label: str) -> None:
-        rule = self.config.rule(label)
-        start = self.clock.now()  # the engine decided to alert: budget starts
-        deadline = start + self.config.alert_budget_seconds
-        timing = Timing(budget=self.config.alert_budget_seconds)
-        try:
-            if rule.settle_seconds > 0:
-                await self._wait_settled(incident, min(deadline, start + rule.settle_seconds))
-            timing.wait = self.clock.now() - start
+        """Alerting push first, enrichment after; silent updates verify first.
 
+        * An alerting push goes out at once with what is ready (title from
+          Frigate's label, the object's thumbnail). Settle, snapshot and AI
+          then follow as passive updates on the same tag; an AI veto
+          retracts it (clear_notification on the tag).
+        * A push that would only update an existing notification silently
+          (escalation, person thread, re-check after a retraction) runs the
+          AI first and is skipped if the AI vetoes it: no buzz is at stake.
+        """
+        rule = self.config.rule(label)
+        start = self.clock.now()  # the trigger: the engine decided to notify
+        recheck = incident.last_suppression in AI_SUPPRESSIONS
+        settled: float | None = None
+        try:
+            if not (self._alerting(incident, label) and not recheck) and rule.settle_seconds > 0:
+                # No buzz at stake: settle before gating, as before push-first,
+                # so a parked object has time to be marked stationary.
+                await self._wait_settled(incident, start + rule.settle_seconds)
+                settled = self.clock.now() - start
             objects = await self._resolve_objects(incident)
             label_objects = [o for o in objects if o.matches(label)]
             alerting = self._alerting(incident, label)
@@ -510,75 +522,13 @@ class NotificationEngine:
             chosen = select_object(objects, label, self._priority, decision.novel_ids)
             verify = self._should_verify(incident, label, rule, chosen)
             check_path = verify == "yes" and self._check_path(incident, label, chosen)
-            answer = await self._describe(incident, label, rule, chosen, deadline=deadline,
-                                          timing=timing, verify=verify, check_path=check_path)
-            description = answer.description if answer else None
-
-            # ---- AI verification: suppress / pass-by / relabel / fail open
-            push_label, push_rule = label, rule
-            ai = self._judge(incident, label, chosen, verify, answer, check_path)
-            if ai is not None and ai.get("applied"):
-                if ai["action"] in ("suppress", "passby") or (
-                        ai["action"] == "relabel" and ai.get("silent")):
-                    self._ai_suppress(incident, label, objects, label_objects, ai)
-                    return
-                if ai["action"] == "relabel":
-                    push_label = ai["ai_label"]
-                    push_rule = self.config.rule(push_label)
-                    alerting = self._alerting(incident, push_label)
-                    redo = await self._gate(incident, push_label, push_rule, label_objects, alerting)
-                    if not redo.push:
-                        incident.last_suppression = redo.reason
-                        self.stats["suppressed"] += 1
-                        self._record(incident, push_label, "suppress", redo.reason,
-                                     objects=objects, ai=ai)
-                        return
-                    decision = redo
-
-            late = await self._allowed(incident.key)
-            if late:
-                incident.last_suppression = late
-                self._record(incident, label, "suppress", late, objects=objects, ai=ai)
-                return
-
-            # ---- commit: this push happens
-            incident.last_suppression = None
-            now = self.clock.now()
-            self.debounce.record(incident.key, push_label, now)
-            if alerting and push_rule.throttle:
-                self.throttle.record(incident.key, now)
-            for obj in label_objects:
-                if obj.id in decision.novel_ids:
-                    self.registry.mark_notified(obj, now)
-            for review_id in incident.reviews:
-                self.registry.mark_review(review_id, now)
-            incident.notified_priority = max(incident.notified_priority or 0, push_rule.priority)
-            incident.notified_label = label  # objects are still matched by Frigate's label
-            incident.subject = self._subject(label, push_label, chosen, ai)
-            is_person = normalize_label(push_label) == "person"
-            thread = self._person_thread(incident) if is_person and not alerting else None
-            here = title_case(self._review_for(incident, chosen).camera)
-            if alerting:
-                incident.first_alert_label = incident.first_alert_label or label
-                incident.person_alerted |= is_person
-            if thread is not None and incident.tag_review_id is None:
-                # Same person walking on: join that notification (its tag).
-                incident.tag_review_id = thread.tag_review_id
-                incident.first_push_at = now
-                logger.info("Person on %s joins the person thread of incident %s", here, thread.id)
-            if incident.tag_review_id is None:
-                incident.tag_review_id = self._review_for(incident, chosen).id
-                incident.first_push_at = now
-            if is_person and incident.person_origin is None:
-                incident.person_origin = (thread.person_origin if thread is not None else None) or here
-            if thread is not None:
-                origin = incident.person_origin
-                incident.place = f"{origin}, then {here}" if origin != here else None
-            incident.person_pushed |= is_person
-            reason = "alert" if alerting else ("person_thread" if thread is not None else "escalated")
-            await self._push(incident, label, chosen, description, passive=not alerting,
-                             reason=reason, timing=timing, started=start, ai=ai,
-                             **({"thread": thread.id} if thread is not None else {}))
+            if alerting and not recheck:
+                await self._push_then_enrich(incident, label, rule, objects, label_objects,
+                                             decision, chosen, verify, check_path, start)
+            else:
+                await self._verify_then_push(incident, label, rule, objects, label_objects,
+                                             decision, chosen, verify, check_path, start, alerting,
+                                             settled)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - one bad event must not kill the engine
@@ -586,6 +536,195 @@ class NotificationEngine:
         finally:
             # Reviews that joined after this flow's send get folded in.
             asyncio.get_running_loop().call_soon(self._maybe_fold, incident)
+
+    def _commit(self, incident: Incident, label: str, push_label: str, push_rule: LabelRule,
+                alerting: bool, decision: Decision, label_objects: list[TrackedObject],
+                chosen: TrackedObject | None, ai: dict[str, Any] | None) -> Incident | None:
+        """Bookkeeping for a push that is about to go out; returns the person
+        thread it joins, if any."""
+        incident.last_suppression = None
+        now = self.clock.now()
+        self.debounce.record(incident.key, push_label, now)
+        if alerting and push_rule.throttle:
+            self.throttle.record(incident.key, now)
+        incident.marked_ids = set()
+        for obj in label_objects:
+            if obj.id in decision.novel_ids:
+                self.registry.mark_notified(obj, now)
+                incident.marked_ids.add(obj.id)
+        for review_id in incident.reviews:
+            self.registry.mark_review(review_id, now)
+        incident.notified_priority = max(incident.notified_priority or 0, push_rule.priority)
+        incident.notified_label = label  # objects are still matched by Frigate's label
+        incident.subject = self._subject(label, push_label, chosen, ai)
+        is_person = normalize_label(push_label) == "person"
+        thread = self._person_thread(incident) if is_person and not alerting else None
+        here = title_case(self._review_for(incident, chosen).camera)
+        if alerting:
+            incident.first_alert_label = incident.first_alert_label or label
+            incident.person_alerted |= is_person
+        if thread is not None and incident.tag_review_id is None:
+            # Same person walking on: join that notification (its tag).
+            incident.tag_review_id = thread.tag_review_id
+            incident.first_push_at = now
+            logger.info("Person on %s joins the person thread of incident %s", here, thread.id)
+        if incident.tag_review_id is None:
+            incident.tag_review_id = self._review_for(incident, chosen).id
+            incident.first_push_at = now
+        if is_person and incident.person_origin is None:
+            incident.person_origin = (thread.person_origin if thread is not None else None) or here
+        if thread is not None:
+            origin = incident.person_origin
+            incident.place = f"{origin}, then {here}" if origin != here else None
+        incident.person_pushed |= is_person
+        return thread
+
+    async def _push_then_enrich(self, incident: Incident, label: str, rule: LabelRule,
+                                objects: list[TrackedObject], label_objects: list[TrackedObject],
+                                decision: Decision, chosen: TrackedObject | None,
+                                verify: str, check_path: bool, start: float) -> None:
+        # ---- 1. alert now, with what is ready
+        self._commit(incident, label, label, rule, True, decision, label_objects, chosen, None)
+        incident.description = None
+        await self._push(incident, label, chosen, None, passive=False, reason="alert",
+                         timing=Timing(llm_outcome="pending"), started=start,
+                         image=self.config.first_image)
+
+        # ---- 2. settle for a better snapshot, then the AI text/verdict;
+        # one silent update carries both (snapshot only if there is no AI).
+        timing = Timing()
+        if rule.settle_seconds > 0:
+            await self._wait_settled(incident, start + rule.settle_seconds)
+            timing.wait = self.clock.now() - start
+            objects = await self._resolve_objects(incident)
+            label_objects = [o for o in objects if o.matches(label)]
+            chosen = select_object(objects, label, self._priority, decision.novel_ids) or chosen
+            pushed = [o for o in label_objects if o.id in incident.marked_ids]
+            if pushed and all(self.registry.verdict(o, rule, ignore_notified=True).reason
+                              == "stationary" for o in pushed):
+                # Frigate has meanwhile marked it as parked where it was first
+                # seen (a re-tracked parked car): take the alert back.
+                await self._retract(incident, label, objects, label_objects, timing, start,
+                                    reason="stationary")
+                return
+        answer = await self._describe(incident, label, rule, chosen, timing=timing,
+                                      verify=verify, check_path=check_path)
+        ai = self._judge(incident, label, chosen, verify, answer, check_path)
+        if await self._allowed(incident.key):
+            return  # paused/silenced meanwhile: leave the notification alone
+        if ai is not None and ai.get("applied") and (
+                ai["action"] in ("suppress", "passby")
+                or (ai["action"] == "relabel" and ai.get("silent"))):
+            await self._retract(incident, label, objects, label_objects, timing, start, ai=ai)
+            return
+        push_label = label
+        if ai is not None and ai.get("applied") and ai["action"] == "relabel":
+            push_label = ai["ai_label"]
+            # The alert was really for the AI's label: rank and thread it as that,
+            # so a real person arriving later still alerts.
+            incident.notified_priority = self.config.rule(push_label).priority
+            if incident.first_alert_label == label:
+                incident.first_alert_label = push_label
+            if normalize_label(label) == "person" and normalize_label(push_label) != "person":
+                incident.person_alerted = incident.person_pushed = False
+                incident.person_origin = incident.place = None
+        incident.subject = self._subject(label, push_label, chosen, ai)
+        description = answer.description if answer else None
+        if chosen is None or not (description or chosen.has_snapshot or push_label != label):
+            self._record(incident, label, "enrich", "nothing_new", ai=ai,
+                         timing=timing.as_dict(self._since_review_start(incident),
+                                               self.clock.now() - start))
+            return
+        reason = "relabel" if push_label != label else ("ai_text" if description else "snapshot")
+        await self._push(incident, label, chosen, description, passive=True, reason=reason,
+                         timing=timing, started=start, ai=ai)
+
+    async def _verify_then_push(self, incident: Incident, label: str, rule: LabelRule,
+                                objects: list[TrackedObject], label_objects: list[TrackedObject],
+                                decision: Decision, chosen: TrackedObject | None,
+                                verify: str, check_path: bool, start: float,
+                                alerting: bool, settled: float | None = None) -> None:
+        timing = Timing()
+        if settled is not None:
+            timing.wait = settled
+        elif rule.settle_seconds > 0:
+            await self._wait_settled(incident, start + rule.settle_seconds)
+            timing.wait = self.clock.now() - start
+        answer = await self._describe(incident, label, rule, chosen, timing=timing,
+                                      verify=verify, check_path=check_path)
+        description = answer.description if answer else None
+
+        push_label, push_rule = label, rule
+        ai = self._judge(incident, label, chosen, verify, answer, check_path)
+        if ai is not None and ai.get("applied"):
+            if ai["action"] in ("suppress", "passby") or (
+                    ai["action"] == "relabel" and ai.get("silent")):
+                self._ai_suppress(incident, label, objects, label_objects, ai)
+                return
+            if ai["action"] == "relabel":
+                push_label = ai["ai_label"]
+                push_rule = self.config.rule(push_label)
+                alerting = self._alerting(incident, push_label)
+                redo = await self._gate(incident, push_label, push_rule, label_objects, alerting)
+                if not redo.push:
+                    incident.last_suppression = redo.reason
+                    self.stats["suppressed"] += 1
+                    self._record(incident, push_label, "suppress", redo.reason,
+                                 objects=objects, ai=ai)
+                    return
+                decision = redo
+
+        if not alerting and not self._can_update(incident):
+            incident.last_suppression = "update_cap"
+            self.stats["suppressed"] += 1
+            self._record(incident, label, "suppress", "update_cap", objects=objects, ai=ai)
+            return
+        late = await self._allowed(incident.key)
+        if late:
+            incident.last_suppression = late
+            self._record(incident, label, "suppress", late, objects=objects, ai=ai)
+            return
+        thread = self._commit(incident, label, push_label, push_rule, alerting, decision,
+                              label_objects, chosen, ai)
+        reason = "alert" if alerting else ("person_thread" if thread is not None else "escalated")
+        await self._push(incident, label, chosen, description, passive=not alerting,
+                         reason=reason, timing=timing, started=start, ai=ai,
+                         **({"thread": thread.id} if thread is not None else {}))
+
+    async def _retract(self, incident: Incident, label: str, objects: list[TrackedObject],
+                       label_objects: list[TrackedObject], timing: Timing, start: float, *,
+                       ai: dict[str, Any] | None = None, reason: str | None = None) -> None:
+        """An alert already on the phone turned out wrong (AI veto, or a
+        parked object after all): clear it, and undo what the push used up so
+        the event can be re-checked or alert when it really moves."""
+        tag = f"frigate-{incident.tag_review_id}"
+        extra = {"timing": timing.as_dict(self._since_review_start(incident),
+                                          self.clock.now() - start), "tag": tag}
+        if ai is not None:
+            self._ai_suppress(incident, label, objects, label_objects, ai, action="retract", **extra)
+        else:
+            incident.last_suppression = reason
+            self.stats["suppressed"] += 1
+            self._record(incident, label, "retract", reason or "retract", objects=objects, **extra)
+        self.stats["retracted"] += 1
+        for oid in incident.marked_ids:
+            self.registry.notified.pop(oid, None)
+        incident.marked_ids = set()
+        incident.notified_priority = None
+        incident.first_alert_label = None
+        incident.person_alerted = False
+        incident.person_pushed = False
+        incident.person_origin = None
+        incident.subject = incident.description = None
+        await self._send(Notification(title="", message="clear_notification",
+                                      data={"tag": tag}, category=self.config.category,
+                                      kind="clear"))
+
+    def _can_update(self, incident: Incident) -> bool:
+        return incident.updates < self.config.max_updates_per_incident
+
+    def _since_review_start(self, incident: Incident) -> float:
+        return self.clock.now() - min(r.start_time for r in incident.reviews.values())
 
     # ---------------------------------------------------------------- titles
     def _kind_title(self, label: str, base: str | None) -> str:
@@ -710,7 +849,8 @@ class NotificationEngine:
         return info
 
     def _ai_suppress(self, incident: Incident, label: str, objects: list[TrackedObject],
-                     label_objects: list[TrackedObject], ai: dict[str, Any]) -> None:
+                     label_objects: list[TrackedObject], ai: dict[str, Any],
+                     action: str = "suppress", **extra: Any) -> None:
         """Not pushed, but not used up either: a new object or a better
         snapshot may trigger a bounded re-check."""
         reason = AI_SUPPRESSION_REASON[ai["action"]]
@@ -719,7 +859,7 @@ class NotificationEngine:
             incident.ai_rechecks_left = self.config.ai_verify.rechecks
         incident.ai_checked_scores = {o.id: o.top_score for o in label_objects}
         self.stats["suppressed"] += 1
-        self._record(incident, label, "suppress", reason, objects=objects, ai=ai)
+        self._record(incident, label, action, reason, objects=objects, ai=ai, **extra)
 
     async def _fold(self, incident: Incident) -> None:
         """A review/camera joined an incident that already pushed: refresh the
@@ -758,6 +898,7 @@ class NotificationEngine:
             or incident.busy()
             or incident.fold_pending
             or incident.folds >= MAX_FOLD_UPDATES
+            or not self._can_update(incident)
             or not set(incident.reviews) - incident.pushed_reviews
         ):
             return
@@ -842,7 +983,7 @@ class NotificationEngine:
                 await asyncio.gather(*leftovers, return_exceptions=True)
 
     async def _describe(self, incident: Incident, label: str, rule: LabelRule,
-                        obj: TrackedObject | None, deadline: float,
+                        obj: TrackedObject | None,
                         timing: Timing | None = None, verify: str = "no",
                         check_path: bool = False) -> AiAnswer | None:
         """One LLM call. With ``verify == "yes"`` it asks for JSON with the
@@ -877,9 +1018,7 @@ class NotificationEngine:
             schema = response_schema(candidates, ask_path=check_path)
         self.stats["llm_calls"] += 1
         t1 = self.clock.now()
-        # What is left of the budget, but never less than ai_min_seconds: a
-        # slow Frigate must not starve the AI (the push may then land late).
-        timeout = max(deadline - t1, self.config.ai_min_seconds)
+        timeout = self.config.ai_timeout_seconds
         try:
             call = (self.describer.describe(prompt, [image], schema=schema) if schema
                     else self.describer.describe(prompt, [image]))
@@ -888,7 +1027,7 @@ class NotificationEngine:
             timing.llm = self.clock.now() - t1
             timing.llm_outcome = "timeout"
             self.stats["llm_timeouts"] = self.stats.get("llm_timeouts", 0) + 1
-            logger.warning("AI description for %s ran out of budget after %.1fs; sending without it",
+            logger.warning("AI description for %s timed out after %.1fs; no AI text",
                            obj.id, timeout)
             return None
         except Exception as exc:  # noqa: BLE001 - LLM/network
@@ -909,7 +1048,8 @@ class NotificationEngine:
                     return review
         return next(iter(incident.reviews.values()))
 
-    def _content(self, incident: Incident, label: str, obj: TrackedObject | None) -> AlertContent:
+    def _content(self, incident: Incident, label: str, obj: TrackedObject | None,
+                 image: str | None = None) -> AlertContent:
         review = self._review_for(incident, obj)
         zones: list[str] = []
         for r in incident.reviews.values():
@@ -925,19 +1065,24 @@ class NotificationEngine:
             image_object_id=obj.id if obj else None,
             tag_review_id=incident.tag_review_id or review.id,
             place=incident.place,
+            image=image,
         )
 
     async def _push(self, incident: Incident, label: str, obj: TrackedObject | None,
                     description: str | None, *, passive: bool, reason: str,
                     timing: Timing | None = None, started: float | None = None,
-                    ai: dict[str, Any] | None = None, **extra: Any) -> None:
-        note = build_alert(self.config, self._content(incident, label, obj),
+                    ai: dict[str, Any] | None = None, image: str | None = None,
+                    **extra: Any) -> None:
+        if description:
+            incident.description = description
+        description = incident.description  # an update keeps the AI text it has
+        note = build_alert(self.config, self._content(incident, label, obj, image),
                            now=self.clock.now(), description=description, passive=passive)
         incident.image_object_id = obj.id if obj else None
         incident.pushed_reviews.update(incident.reviews)
-        if description:
-            incident.description = description
         self.stats["updates" if passive else "pushes"] += 1
+        if passive:
+            incident.updates += 1
         timing = timing or Timing()
         review_start = min(r.start_time for r in incident.reviews.values())
         now = self.clock.now()
@@ -948,10 +1093,10 @@ class NotificationEngine:
                      described=description is not None, timing=timing_dict,
                      **({"ai": ai} if ai else {}), **extra)
         logger.info("TIMING %s %s tag=%s since_trigger=%s since_review_start=%.2fs "
-                    "settle=%.2fs image=%.2fs llm=%.2fs (%s) budget=%.1fs",
+                    "settle=%.2fs image=%.2fs (%s) llm=%.2fs (%s)",
                     "update" if passive else "push", reason, note.tag,
                     timing_dict["since_trigger"], timing_dict["since_review_start"], timing.wait,
-                    timing.image, timing.llm, timing.llm_outcome, timing.budget)
+                    timing.image, timing.image_source, timing.llm, timing.llm_outcome)
         await self._send(note)
 
     async def _send(self, note: Notification) -> None:

@@ -201,11 +201,12 @@ class EngineConfig:
     # Reviews in the same group that start while an incident is open (or
     # within this many seconds after it ended) merge into it.
     merge_window_seconds: float = 30.0
-    # Total time from the moment the engine decides to alert (the trigger
-    # review arrives) to the push: settle + snapshot fetch + AI call. The AI
-    # call gets whatever is left; if the budget runs out the push is sent
-    # without AI text and no follow-up is sent.
-    alert_budget_seconds: float = 5.0
+    # An alert goes out as soon as it triggers; snapshot and AI text follow
+    # as silent updates. The AI call is abandoned after this long.
+    ai_timeout_seconds: float = 8.0
+    # Silent updates (snapshot, AI text, relabel, merges, person thread) per
+    # incident; the first push does not count.
+    max_updates_per_incident: int = 6
     dedupe: DedupeConfig = field(default_factory=DedupeConfig)
     throttle: ThrottleConfig = field(default_factory=ThrottleConfig)
     ai_verify: AiVerifyConfig = field(default_factory=AiVerifyConfig)
@@ -220,15 +221,14 @@ class EngineConfig:
     # this long ago updates that notification silently instead of alerting
     # ("Person on Front Door, then Carport"). 0 turns it off.
     person_thread_seconds: float = 120.0
-    # Frigate API calls in the alert path (snapshot, object lookup). A slow
-    # Frigate must not eat the AI's time: after this the thumbnail is used.
+    # Frigate API calls before the AI call (snapshot, object lookup). A slow
+    # Frigate must not hold up the AI text: after this the thumbnail is used.
     frigate_timeout_seconds: float = 1.0
     # Longest wait for any image (snapshot or thumbnail) before the AI call.
     image_timeout_seconds: float = 1.5
-    # The AI call always gets at least this long, even if the push then lands
-    # after alert_budget_seconds.
-    ai_min_seconds: float = 2.5
     silence_minutes: int = 30
+    # Image on the first push (ready at once) and on the updates after it.
+    first_image: str = "thumbnail.jpg"
     # Image the phone shows: snapshot.jpg | thumbnail.jpg (per tracked object)
     image: str = "snapshot.jpg"
     category: str = "Frigate"
@@ -305,10 +305,11 @@ class EngineConfig:
             cfg.cameras = cameras
         if raw.get("vehicle_labels") is not None:
             cfg.vehicle_labels = tuple(normalize_label(x) for x in raw["vehicle_labels"])
-        for name in ("merge_window_seconds", "alert_budget_seconds", "silence_minutes",
+        for name in ("merge_window_seconds", "ai_timeout_seconds", "max_updates_per_incident",
+                     "first_image", "silence_minutes",
                      "person_alerts_after_vehicle", "person_thread_seconds",
                      "frigate_timeout_seconds",
-                     "image_timeout_seconds", "ai_min_seconds",
+                     "image_timeout_seconds",
                      "image", "category", "frigate_public_url", "ha_public_url"):
             if name in raw and raw[name] is not None:
                 current = getattr(cfg, name)

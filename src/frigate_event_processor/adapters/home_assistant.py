@@ -116,8 +116,8 @@ class HomeAssistantNotifier:
     async def send(self, notification: Notification) -> None:
         payload = notification.service_payload()
         if not self.service.startswith("ticker."):
-            payload.pop("category", None)  # plain notify.* services reject these
-            payload.pop("critical", None)
+            for key in ("category", "critical", "actions"):
+                payload.pop(key, None)  # plain notify.* services reject these
         await self.client.call_service(self.service, payload)
         logger.info("Sent %s via %s: %s | %s", notification.kind, self.service,
                     notification.title, notification.message)

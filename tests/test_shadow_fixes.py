@@ -25,8 +25,25 @@ def answer(visible: str = "yes", seen: str = "car", path: str | None = None,
     return json.dumps(data)
 
 
+ENRICH = ("ai_text", "snapshot", "relabel")
+
+
 def pushes(h: Harness) -> list[tuple[str, bool]]:
-    return [(n.title, n.passive) for n in h.notifier.alerts]
+    """(title, passive) per push as the phone ends up showing it: the silent
+    update that carries the AI text/snapshot retitles the push it follows."""
+    out: list[tuple[str, bool]] = []
+    for d in h.sink.items:
+        if d["action"] not in ("push", "update"):
+            continue
+        if d["reason"] in ENRICH and out:
+            out[-1] = (d["title"], out[-1][1])
+        else:
+            out.append((d["title"], d["passive"]))
+    return out
+
+
+def titles(h: Harness) -> list[str]:
+    return [t for t, _ in pushes(h)]
 
 
 # ============================================== 1. one alert per incident
@@ -77,7 +94,7 @@ def test_higher_label_on_a_new_object_updates_silently_with_its_own_text():
         assert pushes(h) == [("Car on Carport", False), ("USPS on Carport", True)]
         last = h.notifier.alerts[-1]
         assert last.message == "A USPS parcel is left by the door." and last.data["tag"] == "frigate-r1"
-        assert [d["reason"] for d in h.sink.items if d["action"] == "update"] == ["escalated"]
+        assert [d["reason"] for d in h.sink.items if d["action"] == "update"] == ["ai_text", "escalated"]
     run(scenario())
 
 
@@ -150,7 +167,7 @@ def test_parked_object_moving_inside_a_notified_incident_does_not_realert():
         await h.obj(event("c1", "carport", "car", start=T0, box=CAR_BOX))
         await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
         await h.wait(5)
-        assert len(h.notifier.sent) == 1
+        assert len(pushes(h)) == 1
         # A truck that was already parked shows up in the same incident...
         await h.obj(event("t1", "carport", "truck", start=h.now, box=[500, 300, 900, 600], kind="new"))
         both = review_data("r1", "carport", start=T0, detections=["c1", "t1"], objects=["car", "truck"])
@@ -160,7 +177,7 @@ def test_parked_object_moving_inside_a_notified_incident_does_not_realert():
         # ...and then moves while the incident is still open: no new alert.
         await h.obj(event("t1", "carport", "truck", start=h.now, box=[0, 300, 300, 560]))
         await h.finish()
-        assert [n.passive for n in h.notifier.alerts] == [False]
+        assert pushes(h) == [("Car on Carport", False)]
     run(scenario())
 
 
@@ -180,7 +197,7 @@ def test_vehicle_sub_label_is_used_as_is_and_only_for_its_own_object():
                            sub_labels=["Rivian R1S"])
         await h.review("update", both, car)
         await h.finish()
-        assert [n.title for n in h.notifier.alerts] == ["Rivian R1S on Carport", "Person on Carport"]
+        assert titles(h) == ["Rivian R1S on Carport", "Person on Carport"]
         person_prompt = h.llm.calls[-1][0]
         assert "Rivian" not in person_prompt
     run(scenario())
@@ -194,8 +211,8 @@ def test_no_lumped_titles():
                                           objects=["car", "usps"]))
         await h.finish()
         # usps (priority 80) is the trigger; the logo is on a car: "USPS van".
-        assert [n.title for n in h.notifier.alerts] == ["USPS van on Carport Side"]
-        assert h.notifier.alerts[0].message == "A person walks up to the door."
+        assert titles(h) == ["USPS van on Carport Side"]
+        assert h.notifier.last.message == "A person walks up to the door."
     run(scenario())
 
 
@@ -207,9 +224,9 @@ def test_ai_names_a_more_specific_label_for_the_title():
         await h.review("new", review_data("r1", "carport_side", start=T0, detections=["c1"],
                                           objects=["car"]))
         await h.finish()
-        note = h.notifier.alerts[0]
+        note = h.notifier.last
         assert note.title == "USPS van on Carport Side" and note.message == "A USPS van pulls in."
-        push = [d for d in h.sink.items if d["action"] == "push"][0]
+        push = [d for d in h.sink.items if d["reason"] == "ai_text"][0]
         assert push["label"] == "car" and push["ai"]["refined"] == "usps"
         assert push["ai"]["applied"] is False  # car's rules still decided
     run(scenario())
@@ -222,7 +239,7 @@ def test_more_specific_label_must_refine_the_frigate_label():
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
         await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"], objects=["person"]))
         await h.finish()
-        assert [n.title for n in h.notifier.alerts] == ["Person on Porch"]
+        assert titles(h) == ["Person on Porch"]
     run(scenario())
 
 
@@ -245,8 +262,10 @@ def test_car_passing_on_the_street_is_suppressed_on_carport_side():
         await h.review("new", review_data("r1", "carport_side", start=T0, detections=["c1"],
                                           objects=["car"]))
         await h.finish()
-        assert h.notifier.sent == []
-        sup = [d for d in h.sink.items if d["action"] == "suppress"][0]
+        # Buzzed at once, then cleared when the AI saw it drive past.
+        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]
+        assert h.notifier.clears == ["frigate-r1"]
+        sup = [d for d in h.sink.items if d["action"] == "retract"][0]
         assert sup["reason"] == "suppressed_passby"
         assert sup["ai"]["vehicle_path"] == "passing" and sup["ai"]["object"] == "c1"
         assert h.engine.stats["ai_passby"] == 1
@@ -266,7 +285,7 @@ def test_car_entering_or_unsure_still_pushes():
             await h.review("new", review_data("r1", "carport_side_wide", start=T0, detections=["c1"],
                                               objects=["car"]))
             await h.finish()
-            assert len(h.notifier.alerts) == 1, path
+            assert len(pushes(h)) == 1 and not h.notifier.clears, path
     run(scenario())
 
 
@@ -278,7 +297,7 @@ def test_passby_fails_open_on_unparsable_answer_and_timeout():
         await h.review("new", review_data("r1", "carport_side", start=T0, detections=["c1"],
                                           objects=["car"]))
         await h.finish()
-        assert len(h.notifier.alerts) == 1
+        assert len(pushes(h)) == 1 and not h.notifier.clears
 
         h = Harness()
         h.llm.delay = 30
@@ -286,7 +305,7 @@ def test_passby_fails_open_on_unparsable_answer_and_timeout():
         await h.review("new", review_data("r1", "carport_side", start=T0, detections=["c1"],
                                           objects=["car"]))
         await h.finish()
-        assert len(h.notifier.alerts) == 1
+        assert len(pushes(h)) == 1 and not h.notifier.clears
     run(scenario())
 
 
@@ -297,7 +316,7 @@ def test_passby_only_on_configured_cameras_and_vehicles():
         await h.obj(event("c1", "carport", "car", start=T0, box=CAR_BOX))
         await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
         await h.finish()
-        assert len(h.notifier.alerts) == 1
+        assert len(pushes(h)) == 1 and not h.notifier.clears
         assert "vehicle_path" not in h.llm.schemas[0]["schema"]["properties"]
         assert h.frigate.crops == [True]
 
@@ -308,7 +327,7 @@ def test_passby_only_on_configured_cameras_and_vehicles():
         await h.review("new", review_data("r1", "carport_side", start=T0, detections=["p1"],
                                           objects=["person"]))
         await h.finish()
-        assert len(h.notifier.alerts) == 1
+        assert len(pushes(h)) == 1 and not h.notifier.clears
         assert "vehicle_path" not in h.llm.schemas[0]["schema"]["properties"]
     run(scenario())
 
@@ -323,7 +342,7 @@ def test_passby_never_suppresses_a_relabel_to_person():
         await h.review("new", review_data("r1", "carport_side", start=T0, detections=["c1"],
                                           objects=["car"]))
         await h.finish()
-        assert [n.title for n in h.notifier.alerts] == ["Person on Carport Side"]
+        assert titles(h) == ["Person on Carport Side"] and not h.notifier.clears
         assert h.engine.stats["ai_passby"] == 0 and h.engine.stats["ai_relabel"] == 1
     run(scenario())
 
@@ -337,7 +356,7 @@ def test_passby_applies_to_a_relabel_between_vehicles_and_carriers_on_a_car():
         await h.review("new", review_data("r1", "carport_side", start=T0, detections=["c1"],
                                           objects=["car"]))
         await h.finish()
-        assert h.notifier.alerts == [] and h.engine.stats["ai_passby"] == 1
+        assert h.notifier.clears == ["frigate-r1"] and h.engine.stats["ai_passby"] == 1
     run(scenario())
 
 
@@ -349,7 +368,7 @@ def test_passby_log_only_records_and_pushes():
         await h.review("new", review_data("r1", "carport_side", start=T0, detections=["c1"],
                                           objects=["car"]))
         await h.finish()
-        assert len(h.notifier.alerts) == 1
+        assert len(pushes(h)) == 1 and not h.notifier.clears
         assert h.engine.stats["ai_would_passby"] == 1 and h.engine.stats["ai_passby"] == 0
     run(scenario())
 

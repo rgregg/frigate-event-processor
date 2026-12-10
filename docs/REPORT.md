@@ -44,8 +44,9 @@ the idea of reviews and camera groups, both of which are in the new design.
     seen where they were put down;
   - a dedupe-suppressed incident wakes up if one of its objects then moves:
     that is a departure.
-- **Image.** The image is the per-object `snapshot.jpg` via HA's Frigate
-  notification proxy. The object is chosen as: matches the trigger label →
+- **Image.** The alert carries the per-object `thumbnail.jpg`
+  (`first_image`) and the update that follows the per-object `snapshot.jpg`,
+  both via HA's Frigate notification proxy. The object is chosen as: matches the trigger label →
   judged novel → has a snapshot → newest `start_time` → best score. With no
   object known yet the image is `review_preview.gif`. Objects missing from the
   MQTT store are looked up via `GET /api/events/<id>`.
@@ -122,13 +123,57 @@ turned off if Explore search really is unused.
 - **Street pass-bys.** On `carport_side` and `carport_side_wide`
   (`cameras.<cam>.passby_check`), the AI is also asked whether the vehicle is
   entering, leaving, parked or just passing on the street, and is sent the
-  whole frame. A confident `passing` suppresses the push (`suppressed_passby`);
-  anything else pushes. This would have removed the 4 carport_side pushes
+  whole frame. A confident `passing` retracts the alert (`suppressed_passby`;
+  before push-first it suppressed the push); anything else keeps it. This would have removed the 4 carport_side pushes
   between 4:52 and 5:38 pm, provided the model sees them as clearly on the
   street.
 - **Location words.** Each camera has a plain-language `location` that goes
   into the prompt ("the carport, the covered parking area beside the
   house"), with an instruction not to name places that are not in view.
+
+### Push first, update passively (2026-12-09)
+
+Ryan wants the buzz as soon as Frigate says something is there; the AI is
+for the details, not a gate. The first push now goes out the moment the
+engine decides to notify, for every label, with Frigate's label and camera in
+the title and the object's `thumbnail.jpg` through HA's proxy
+(`first_image`; the phone fetches it, so the engine never waits on it). Then:
+
+1. settle (person 0 s, others 2 s or review end);
+2. if every object the alert was for is now stationary in place, the alert
+   is cleared (a parked car Frigate re-tracked);
+3. snapshot (1 s, thumbnail fallback at 1.5 s) and the AI call
+   (`ai_timeout_seconds`, 8 s);
+4. one passive update on the same tag with the snapshot and the AI text
+   (`push.interruption-level: passive`, `sound: none`, `critical: false`).
+   A relabel retitles it there.
+
+An AI veto (label not there, relabel to a label that does not notify, street
+pass-by) retracts the alert. It sends `clear_notification` with the alert's
+tag through `ticker.notify`, the companion app's clear command. Ticker's own
+`ticker.clear_notification` service only knows Ticker's tags
+(`ticker_<category>` or a title hash), so it cannot clear `frigate-<review>`.
+The retraction undoes what the alert used up (notified objects, incident
+priority), so a later re-check or a real departure can still alert.
+
+Silent updates (higher label later, person thread, re-check after a
+retraction) stay verify-first: the AI runs before them and a veto skips the
+update. Retracting those would clear the earlier, valid alert that shares the
+tag. A re-check after a retraction alerts only once the AI confirms, so one
+event never buzzes twice for nothing. `max_updates_per_incident` (6) caps the
+silent updates per incident.
+
+From the 2026-12-09 log (24 alerts on the budgeted build):
+- trigger-to-first-push was median 2.28 s, max 5.02 s; it is now the HA call
+  alone (0 s in the engine);
+- trigger-to-AI-text (settle + image + LLM) would be median 2.25 s, max
+  5.0 s. The 3 alerts whose LLM hit the old 3 s budget will now take as long
+  as the model needs, up to 8 s, instead of going out without text.
+
+Trade-off: a parked car that Frigate re-tracks, in a spot the engine has no
+memory of (first time after a restart), used to be caught by the settle
+before any push. Now it can buzz and then be cleared about 2 s later.
+Parked-spot memory still stops it before the push in the usual case.
 
 ### Fix from the 2026-12-09 shadow log: one person, one alert
 
@@ -170,7 +215,8 @@ because review overlap during an ordinary walk would trigger it.
   reported label is visible, which configured label is actually in the image
   (or `none`), and a short reason. Frigate's detector is the weaker
   classifier, so:
-  - not visible and none of the labels: no push, logged as
+  - not visible and none of the labels: the alert is retracted (since
+    push-first; it used to be no push), logged as
     `suppressed_by_ai` with reason, snapshot object and review id, counted;
   - not visible but another label (person → deer, car → ups): the AI label
     gives the title and its rules decide (notify, severity, priority, dedupe);
@@ -259,8 +305,8 @@ confirmed skips, bounded re-checks, and log-only and off modes. 24 are for the
 shadow-evaluation fixes: one alert per incident, the person-after-vehicle
 exception, no re-alert on movement, titles and sub-labels, AI refinement,
 pass-by suppress (never for a relabel to a person), fail-open, log-only and camera scope, and location in the
-prompt. 5 more cover the slow-Frigate image fallback and the AI floor. Engine scenarios on Frigate 0.18.3-shaped payloads
-cover every rule above: silence, pause, mid-wait pause, re-decision after unpause, groups, merge, late reviews folded silently after the push (including within the merge window after the end), fold cap, no fold while silenced, budget exhaustion (LLM and slow snapshot) without follow-up, configurable budget, person text in the first push, timing records, a new car joining a parked-car incident,
+prompt. 5 more cover the slow-Frigate image fallback. Engine scenarios on Frigate 0.18.3-shaped payloads
+cover every rule above: silence, pause, mid-wait pause, re-decision after unpause, groups, merge, late reviews folded silently after the push (including within the merge window after the end), fold cap, no fold while silenced, alert at once with the AI text as a silent update, AI timeout, slow Frigate only delaying the update, retraction of a parked re-track, the update cap, timing records, a new car joining a parked-car incident,
 escalation, parked re-track, departure, throttle notice and roll, debounce,
 detection-level opt-in, shadow without LLM, LLM failure, restart state and
 the API fallback. There are also adapter tests on httpx mock transports and a

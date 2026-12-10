@@ -86,7 +86,22 @@ class FakeNotifier:
 
     @property
     def alerts(self) -> list[Any]:
-        return [n for n in self.sent if n.kind != "throttle"]
+        """Alert and update pushes (no throttle notices or clears)."""
+        return [n for n in self.sent if n.kind in ("alert", "update")]
+
+    @property
+    def buzzes(self) -> list[Any]:
+        """Alerting pushes only (what makes the phone buzz)."""
+        return [n for n in self.sent if n.kind == "alert"]
+
+    @property
+    def clears(self) -> list[str]:
+        return [n.data["tag"] for n in self.sent if n.kind == "clear"]
+
+    @property
+    def last(self) -> Any:
+        """Latest alert/update: what the phone shows now."""
+        return self.alerts[-1]
 
 
 class FakeFrigate:

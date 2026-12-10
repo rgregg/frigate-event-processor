@@ -257,7 +257,9 @@ def test_replay_of_capture(tmp_path, capsys):
     settings = settings_from_dict({})
     engine = run(replay(settings, str(capture)))
     out = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [(d["action"], d["label"]) for d in out] == [("push", "person"), ("push", "car")]
+    assert [(d["action"], d["label"]) for d in out if d["action"] == "push"] == [("push", "person"), ("push", "car")]
+    # Each alert is followed by its snapshot update (no LLM in shadow replay).
+    assert all(d["reason"] in ("alert", "snapshot") for d in out)
     assert engine.stats["llm_calls"] == 0
 
 

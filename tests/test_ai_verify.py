@@ -24,6 +24,11 @@ def decisions(h: Harness, action: str) -> list[dict]:
     return [d for d in h.sink.items if d["action"] == action]
 
 
+def ai_update(h: Harness) -> dict:
+    """The silent update that carried the AI result."""
+    return [d for d in h.sink.items if d["reason"] in ("ai_text", "snapshot", "relabel")][0]
+
+
 async def person_alert(h: Harness, camera: str = "porch", rid: str = "r1", oid: str = "p1",
                        **kw) -> None:
     await h.obj(event(oid, camera, "person", start=h.now, box=PERSON_BOX, **kw))
@@ -76,9 +81,12 @@ def test_ai_says_no_person_suppresses_and_counts():
         h.llm.text = answer("no", "none")
         await person_alert(h)
         await h.finish()
-        assert h.notifier.sent == []
-        sup = decisions(h, "suppress")
+        # The alert went out at once; the veto clears it from the phone.
+        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]
+        assert h.notifier.clears == ["frigate-r1"]
+        sup = decisions(h, "retract")
         assert len(sup) == 1 and sup[0]["reason"] == "suppressed_by_ai"
+        assert sup[0]["tag"] == "frigate-r1" and h.engine.stats["retracted"] == 1
         ai = sup[0]["ai"]
         assert ai["ai_reason"] == "only moving leaves" and ai["object"] == "p1" and ai["review"] == "r1"
         assert ai["frigate_label"] == "person" and ai["applied"] is True
@@ -102,7 +110,7 @@ def test_every_label_is_verified_with_its_own_question():
         await h.obj(event("d1", "backyard", "rabbit", start=T0, box=[0, 0, 9, 9]))
         await h.review("new", review_data("r3", "backyard", start=T0, detections=["d1"], objects=["rabbit"]))
         await h.finish()
-        assert h.notifier.sent == []
+        assert sorted(h.notifier.clears) == ["frigate-r1", "frigate-r2", "frigate-r3"]
         prompts = " | ".join(c[0] for c in h.llm.calls)
         assert "is there a package or parcel in this image?" in prompts
         assert "is there a car or other vehicle in this image?" in prompts
@@ -117,8 +125,8 @@ def test_ai_confirms_and_its_description_is_used():
         h.llm.text = answer("yes", "person", description="A courier walks up with a box.")
         await person_alert(h)
         await h.finish()
-        assert [n.message for n in h.notifier.sent] == ["A courier walks up with a box."]
-        assert decisions(h, "push")[0]["ai"]["action"] == "keep"
+        assert h.notifier.last.message == "A courier walks up with a box."
+        assert ai_update(h)["ai"]["action"] == "keep"
     run(scenario())
 
 
@@ -129,11 +137,12 @@ def test_ai_relabels_person_to_car():
                             reason="vehicle, no person")
         await person_alert(h, camera="carport")
         await h.finish()
-        assert len(h.notifier.sent) == 1
-        note = h.notifier.sent[0]
-        assert note.title == "Car on Carport"
-        assert note.message == "A grey SUV pulls into the carport."
-        push = decisions(h, "push")[0]
+        # Alerted as Frigate's person, retitled silently once the AI answers.
+        assert [(n.title, n.passive) for n in h.notifier.sent] == [
+            ("Person on Carport", False), ("Car on Carport", True)]
+        assert h.notifier.last.message == "A grey SUV pulls into the carport."
+        push = ai_update(h)
+        assert push["reason"] == "relabel"
         assert push["ai"]["frigate_label"] == "person" and push["ai"]["ai_label"] == "car"
         assert h.engine.stats["ai_relabel"] == 1
         inc = h.engine.incidents[0]
@@ -147,8 +156,8 @@ def test_ai_relabel_to_label_without_a_rule_is_silent():
         h.llm.text = answer("no", "deer", reason="a deer, not a person")
         await person_alert(h, camera="yard_wide")
         await h.finish()
-        assert h.notifier.sent == []
-        sup = decisions(h, "suppress")[0]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]
+        sup = decisions(h, "retract")[0]
         assert sup["reason"] == "ai_relabel_silent" and sup["ai"]["ai_label"] == "deer"
     run(scenario())
 
@@ -160,7 +169,7 @@ def test_ai_relabel_to_configured_animal_pushes_with_its_rules():
         h.llm.text = answer("no", "deer", description="A deer grazes by the fence.")
         await person_alert(h, camera="yard_wide")
         await h.finish()
-        assert [n.title for n in h.notifier.sent] == ["Deer on Yard Wide"]
+        assert h.notifier.last.title == "Deer on Yard Wide" and not h.notifier.clears
     run(scenario())
 
 
@@ -171,8 +180,8 @@ def test_ai_relabel_to_label_with_notify_false_is_silent():
         h.llm.text = answer("no", "car")
         await person_alert(h, camera="carport")
         await h.finish()
-        assert h.notifier.sent == []
-        assert decisions(h, "suppress")[0]["reason"] == "ai_relabel_silent"
+        assert h.notifier.clears == ["frigate-r1"]
+        assert decisions(h, "retract")[0]["reason"] == "ai_relabel_silent"
     run(scenario())
 
 
@@ -184,8 +193,8 @@ def test_unsure_answer_fails_open():
         h.llm.text = answer("unsure", "unsure", description="A dark shape near the door.")
         await person_alert(h)
         await h.finish()
-        assert [n.message for n in h.notifier.sent] == ["A dark shape near the door."]
-        assert h.engine.stats["ai_failed_open"] == 1
+        assert h.notifier.last.message == "A dark shape near the door."
+        assert not h.notifier.clears and h.engine.stats["ai_failed_open"] == 1
     run(scenario())
 
 
@@ -195,8 +204,8 @@ def test_unparsable_answer_fails_open_with_template_text():
         h.llm.text = '{"description": "A person'
         await person_alert(h)
         await h.finish()
-        assert [n.message for n in h.notifier.sent] == ["Person detected on Porch."]
-        assert decisions(h, "push")[0]["ai"]["action"] == "fail_open"
+        assert h.notifier.last.message == "Person detected on Porch."
+        assert ai_update(h)["ai"]["action"] == "fail_open" and not h.notifier.clears
     run(scenario())
 
 
@@ -207,8 +216,8 @@ def test_timeout_fails_open():
         h.llm.delay = 30
         await person_alert(h)
         await h.finish()
-        assert [n.message for n in h.notifier.sent] == ["Person detected on Porch."]
-        assert decisions(h, "push")[0]["ai"]["why"] == "no_answer"
+        assert h.notifier.last.message == "Person detected on Porch."
+        assert ai_update(h)["ai"]["why"] == "no_answer" and not h.notifier.clears
         assert h.engine.stats["ai_failed_open"] == 1
     run(scenario())
 
@@ -222,7 +231,7 @@ def test_llm_error_fails_open():
         h.llm.describe = boom  # type: ignore[assignment]
         await person_alert(h)
         await h.finish()
-        assert len(h.notifier.sent) == 1
+        assert len(h.notifier.buzzes) == 1 and not h.notifier.clears
     run(scenario())
 
 
@@ -236,10 +245,10 @@ def test_recognised_face_skips_verification():
         await h.review("new", review_data("r1", "front_steps", start=T0, detections=["p1"],
                                           objects=["person-verified"], sub_labels=["Ryan"]))
         await h.finish()
-        assert [n.title for n in h.notifier.sent] == ["Ryan on Front Steps"]
+        assert {n.title for n in h.notifier.sent} == {"Ryan on Front Steps"}
         assert h.llm.schemas == [None]  # plain description, no verification question
         assert h.engine.stats["ai_skipped_confirmed"] == 1
-        assert decisions(h, "push")[0]["ai"] == {"verify": "confirmed"}
+        assert ai_update(h)["ai"] == {"verify": "confirmed"}
     run(scenario())
 
 
@@ -251,7 +260,7 @@ def test_known_plate_skips_verification():
         await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"],
                                           objects=["car-verified"], sub_labels=["TeslaModelS"]))
         await h.finish()
-        assert len(h.notifier.sent) == 1 and h.llm.schemas == [None]
+        assert not h.notifier.clears and h.llm.schemas == [None]
     run(scenario())
 
 
@@ -265,12 +274,14 @@ def test_suppressed_incident_rechecked_once_when_a_new_object_joins():
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
         await h.review("new", r1)
         await h.wait(3)
-        assert h.notifier.sent == []
+        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]
         await h.obj(event("p2", "porch", "person", start=h.now, box=[300, 100, 400, 400]))
         r2 = review_data("r1", "porch", start=T0, detections=["p1", "p2"], objects=["person"])
         await h.review("update", r2, r1)
         await h.finish()
-        assert [n.message for n in h.notifier.sent] == ["Now a person."]
+        # The re-check asks the AI first: no second buzz unless it confirms.
+        assert [n.kind for n in h.notifier.sent] == ["alert", "clear", "alert"]
+        assert h.notifier.last.message == "Now a person."
         assert len(h.llm.calls) == 2 and h.engine.stats["ai_rechecks"] == 1
     run(scenario())
 
@@ -292,7 +303,7 @@ def test_rechecks_are_bounded():
             await h.review("update", cur, prev)
             prev = cur
         await h.finish()
-        assert h.notifier.sent == []
+        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]  # re-check vetoed too
         assert len(h.llm.calls) == 2  # first check + one re-check
         assert h.engine.stats["ai_rechecks"] == 1
     run(scenario())
@@ -310,7 +321,8 @@ def test_better_snapshot_triggers_recheck_small_gain_does_not():
         assert len(h.llm.calls) == 1
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX, top_score=0.90))
         await h.finish()
-        assert [n.message for n in h.notifier.sent] == ["Clearer now."]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "clear", "alert"]
+        assert h.notifier.last.message == "Clearer now."
         assert len(h.llm.calls) == 2
     run(scenario())
 
@@ -323,8 +335,8 @@ def test_log_only_mode_pushes_but_records_would_suppress():
         h.llm.text = answer("no", "none")
         await person_alert(h)
         await h.finish()
-        assert len(h.notifier.sent) == 1
-        ai = decisions(h, "push")[0]["ai"]
+        assert not h.notifier.clears
+        ai = ai_update(h)["ai"]
         assert ai["action"] == "suppress" and ai["applied"] is False and ai["mode"] == "log_only"
         assert h.engine.stats["ai_would_suppress"] == 1 and h.engine.stats["ai_suppress"] == 0
     run(scenario())
@@ -336,7 +348,7 @@ def test_log_only_mode_does_not_relabel():
         h.llm.text = answer("no", "car")
         await person_alert(h, camera="carport")
         await h.finish()
-        assert [n.title for n in h.notifier.sent] == ["Person on Carport"]
+        assert {n.title for n in h.notifier.sent} == {"Person on Carport"}
         assert h.engine.stats["ai_would_relabel"] == 1
     run(scenario())
 
@@ -349,7 +361,7 @@ def test_mode_off_and_rule_off_ask_no_question():
             h.llm.text = "A person at the door."
             await person_alert(h)
             await h.finish()
-            assert h.llm.schemas == [None] and len(h.notifier.sent) == 1
+            assert h.llm.schemas == [None] and len(h.notifier.buzzes) == 1
     run(scenario())
 
 
@@ -373,8 +385,8 @@ def test_shadow_with_call_llm_verifies_and_counts_without_delivering():
         await person_alert(h)
         await h.finish()
         assert len(h.llm.calls) == 1
-        assert decisions(h, "suppress")[0]["reason"] == "suppressed_by_ai"
-        assert decisions(h, "suppress")[0]["delivered"] is False
+        assert decisions(h, "retract")[0]["reason"] == "suppressed_by_ai"
+        assert decisions(h, "retract")[0]["delivered"] is False
         h2 = Harness(delivers=False, wants_ai=False)
         await person_alert(h2)
         await h2.finish()

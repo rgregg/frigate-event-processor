@@ -8,13 +8,15 @@ real-world event**: the right picture plus an AI description, delivered through
 Home Assistant (`ticker.notify` by default). It replaces the "Frigate: Mobile
 Alert Notifications" HA automation.
 
-- One alert per event, with the AI text already in it, within a 5 s budget
-  (`alert_budget_seconds`) counted from when the engine decides to alert.
-  For a person the engine fetches the snapshot and calls the LLM straight
-  away. Other labels first settle about 2 s (`settle_seconds`, less if the
-  review ends) so Frigate can find a better snapshot, then call the LLM. The
-  LLM gets whatever budget is left. If the budget runs out, the push goes
-  without text and no follow-up is sent.
+- Push first, update passively. The alert goes out the moment the engine
+  decides to notify, with what is ready: Frigate's label and camera in the
+  title and the object's thumbnail (`first_image`). No settle or AI wait
+  comes before it. The snapshot and the AI text then follow as one silent
+  update on the same tag (passive, no sound). For a person that starts at
+  once; other labels first settle about 2 s (`settle_seconds`, less if the
+  review ends) so Frigate can find a better snapshot. If the AI says the
+  object is not there (or a car is only passing on the street), the alert
+  is cleared from the phone.
 - Right picture. The image is the tracked object that matches the trigger
   label, preferring new (not parked or already-notified) objects, then the most
   recently started one. Frigate's `detections` list is not in time order, so
@@ -39,10 +41,13 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
                                              │
             gates: paused? silenced? duplicate / parked? debounce? throttle?
                                              │
-           person (settle 0): image ─► AI text ─► one push        ┐ within
-           others (settle 2 s, or review end): image ─► AI text ─► one push ┘ 5 s budget
-           higher label later in the incident ─► silent update, same tag
-             (except the first person after a vehicle alert: alerts)
+           first push of the incident ─► ALERT at once (label + camera, thumbnail)
+              └─ settle (person 0, others 2 s) ─► snapshot ─► AI
+                    ├─ confirmed / unsure ─► silent update: snapshot + AI text
+                    ├─ relabel ─► silent update with the new title
+                    └─ not there / street pass-by / still parked ─► clear the alert
+           higher label later in the incident ─► AI first, then silent update, same tag
+             (except the first person after a vehicle alert: alerts at once)
            later review/camera in the same incident ─► silent refresh, same tag
 ```
 
@@ -52,7 +57,10 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
   detection to alert triggers when it is upgraded.
 - **One alert per incident.** Only the incident's first push alerts. A
   higher-priority label that shows up later (package after a car) updates the
-  same notification silently: passive, same tag, with its own AI text. The one
+  same notification silently: passive, same tag, with its own AI text. These
+  silent updates ask the AI first and are skipped on a veto, since no buzz is
+  at stake and clearing the tag would also remove the valid alert. At most
+  `max_updates_per_incident` (6) silent updates go out per incident. The one
   exception is the old HA rule: the first person joining an incident that
   alerted for a vehicle (`vehicle_labels`) alerts
   (`person_alerts_after_vehicle: true`). If nothing has been pushed yet (the
@@ -70,13 +78,18 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
 - **Movement.** Inside an incident that already pushed, an object moving never
   re-alerts. A parked object that drives off later shows up in a new review,
   which is a new incident and alerts when the object has left its parked spot.
-- **Slow Frigate.** The snapshot gets `frigate_timeout_seconds` (1 s). The
-  thumbnail is fetched in parallel, and the first image available within
-  `image_timeout_seconds` (1.5 s) goes to the AI. The AI gets what is left
-  of the 5 s budget but at least `ai_min_seconds` (2.5 s), so a slow Frigate
-  makes a push land at about 6 s with text instead of at 5 s without.
-  `timing.image_source` and the `image_thumbnail` counter show when it
-  happened.
+- **Slow Frigate.** A slow Frigate never delays the alert: it carries the
+  HA proxy's thumbnail URL, which the phone loads itself. For the AI, the
+  snapshot gets `frigate_timeout_seconds` (1 s); the thumbnail is fetched in
+  parallel, and the first image available within `image_timeout_seconds`
+  (1.5 s) goes to the AI, which has `ai_timeout_seconds` (8 s).
+  `timing.image_source` and the `image_thumbnail` counter show when the
+  fallback happened.
+- **Parked after all.** If every object the alert was for turns out to be a
+  parked one once the settle is over (Frigate marks it stationary), the
+  alert is cleared and the object is not used up. Before push-first this was
+  caught before the push; now a re-tracked parked car without parked-spot
+  memory can buzz and then disappear about 2 s later.
 - **Late arrivals.** A review or camera that joins the incident after its push
   (while it is still open, or within the 30 s merge window after it ended)
   refreshes the same notification silently. The refresh keeps the tag, is
@@ -101,18 +114,24 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
 
 The model is far better at telling what is in a picture than Frigate's
 local detector. The engine therefore makes one LLM call (structured JSON,
-inside the same 5 s budget) that returns the description plus two answers:
+right after the alert went out) that returns the description plus two answers:
 "is there a `<label>` in this image?" and which configured label is really
 the main subject (or `none`).
 
 | model answer | result |
 |---|---|
-| label visible | push as Frigate said |
-| not visible, sees none of the labels | no push (`suppressed_by_ai`, reason, snapshot object and review id logged and counted) |
-| not visible, sees another label (person → deer, car → ups) | relabel: that label's rules (notify, severity, priority, dedupe, throttle) and title apply; both labels are logged. A label without its own rule stays silent (`ai_relabel_silent`) |
-| label visible, names a more specific label (car → usps) | push with Frigate's label rules; title from the AI label (`USPS van on Carport Side`) |
-| vehicle just passing on the street (cameras with `passby_check`) | no push (`suppressed_passby`), counted as `ai_passby` |
-| unsure, contradictory, unparsable, timeout, error | fail open: push as Frigate said |
+| label visible | silent update with the AI text |
+| not visible, sees none of the labels | retract: the alert is cleared from the phone (`retract`/`suppressed_by_ai`, reason, snapshot object and review id logged and counted) |
+| not visible, sees another label (person → deer, car → ups) | relabel: silent update with that label's title; the incident is ranked as that label from then on, so a real person later still alerts. A label without its own rule (or with `notify: false`) is retracted (`ai_relabel_silent`) |
+| label visible, names a more specific label (car → usps) | silent update; title from the AI label (`USPS van on Carport Side`) |
+| vehicle just passing on the street (cameras with `passby_check`) | retract (`suppressed_passby`), counted as `ai_passby` |
+| unsure, contradictory, unparsable, timeout, error | fail open: the alert stays |
+
+Retracting sends `clear_notification` as the message with the alert's tag
+(the companion app's clear command) through the same service. Ticker's own
+`ticker.clear_notification` only clears Ticker's own tags, so it cannot clear
+`frigate-<review>`. For a silent update (escalation, person thread, re-check)
+the AI runs first and a veto just skips it.
 
 - **Street pass-bys.** On cameras with `passby_check` (carport_side and
   carport_side_wide by default), the call also asks whether the vehicle is
@@ -124,10 +143,12 @@ the main subject (or `none`).
   `*`). `verify_subject` phrases the question per label.
 - **Frigate confirmed.** Verification is skipped when Frigate already
   confirmed the object (`person-verified` face, known plate sub-label).
-- **Not used up.** An AI-suppressed event can be re-checked
+- **Not used up.** An AI-retracted event can be re-checked
   `ai_verify.rechecks` times (default 1). A re-check happens when a new
   object joins the review, or when Frigate's best snapshot of an object
-  improves (top score +0.05).
+  improves (top score +0.05). A re-check asks the AI first and alerts, with
+  the text, only if the AI confirms, so one event never buzzes twice for
+  nothing.
 - **Modes.** `ai_verify.mode` is `enforce` (default, since the engine runs
   in shadow mode first), `log_only` (record `would_suppress` /
   `would_relabel`, still push as Frigate said) or `off`.
@@ -180,14 +201,16 @@ The health endpoint is `GET :8080/` and returns 200 once MQTT is connected.
 
 `shadow.enabled: true` sends nothing to `ticker.notify`. Every decision is
 logged and appended to `/data/decisions.jsonl`
-(`{"action": "push|update|suppress", "reason": ..., "title": ..., "image": ..., "timing": ...}`).
-Each push and update carries `timing`, in seconds:
-- `budget`: the alert budget;
+(`{"action": "push|update|retract|suppress", "reason": ..., "title": ..., "image": ..., "timing": ...}`).
+The alert's record has `reason: alert` and `llm_outcome: pending`; the update
+that follows has `reason: ai_text` (or `snapshot`, `relabel`). Each record
+carries `timing`, in seconds:
 - `wait`: settle time;
-- `image`: snapshot fetch;
+- `image`: snapshot/thumbnail fetch, and `image_source`;
 - `llm`: model call;
-- `llm_outcome`: `ok`, `timeout`, `no_budget`, `error`, `shadow`, ...;
-- `since_trigger`: from the engine's decision to alert to the send;
+- `llm_outcome`: `ok`, `timeout`, `error`, `shadow`, `pending`, ...;
+- `since_trigger`: from the engine's decision to notify to this send
+  (trigger-to-first-push on the alert, trigger-to-AI-text on the update);
 - `since_review_start`: from Frigate's review start to the send.
 
  The same values are in a `TIMING` log line. In
@@ -222,7 +245,7 @@ defaults. Per-label fields:
 | `min_severity` | alert | `alert` or `detection` |
 | `priority` | 10 | person 100, package/carriers 80, car 50, bicycle 40 |
 | `ai_verify` / `verify_subject` | true / "a `<label>`" | ask the model whether the label is really there; phrasing of the question |
-| `settle_seconds` | 2 (person 0) | wait for a better snapshot before the AI call; counts against `alert_budget_seconds` (default 5) |
+| `settle_seconds` | 2 (person 0) | wait for a better snapshot before the AI call (the alert itself never waits) |
 | `ai` / `prompt` | true / Frigate's prompts | AI description and its prompt (`{label}`, `{camera}`, `{location}`) |
 | `title` / `vehicle_title` / `refines` | title-cased label; carriers `USPS` / `USPS van` / `[car, truck, package]` | names in titles; a carrier the AI sees on a car refines the title |
 | `debounce_seconds` | 0 | optional per-group-per-label safety net |

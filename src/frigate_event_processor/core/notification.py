@@ -48,7 +48,7 @@ class Notification:
     data: dict[str, Any] = field(default_factory=dict)
     category: str = "Frigate"
     passive: bool = False
-    kind: str = "alert"  # alert | update | throttle
+    kind: str = "alert"  # alert | update | throttle | clear
 
     @property
     def tag(self) -> str:
@@ -64,8 +64,12 @@ class Notification:
         """
         payload: dict[str, Any] = {"category": self.category, "title": self.title,
                                    "message": self.message, "data": self.data}
-        if self.passive:
+        if self.passive or self.kind == "clear":
             payload["critical"] = False
+        if self.kind == "clear":
+            # Companion-app command: removes the notification with this tag.
+            # (ticker.clear_notification only clears Ticker's own smart tags.)
+            payload["actions"] = "none"
         return payload
 
 
@@ -86,6 +90,8 @@ class AlertContent:
     tag_review_id: str = ""
     # Where, when it differs from the camera ("Front Door, then Carport").
     place: str | None = None
+    # Per-object image file; default config.image (snapshot.jpg).
+    image: str | None = None
 
 
 def build_title(content: AlertContent) -> str:
@@ -102,7 +108,7 @@ def build_message(content: AlertContent) -> str:
 def image_url(config: EngineConfig, content: AlertContent, cache_bust: float) -> str:
     base = config.ha_public_url.rstrip("/") + "/api/frigate/notifications"
     if content.image_object_id:
-        return f"{base}/{content.image_object_id}/{config.image}?cb={int(cache_bust)}"
+        return f"{base}/{content.image_object_id}/{content.image or config.image}?cb={int(cache_bust)}"
     # No tracked object known yet: Frigate's animated review preview.
     return f"{base}/{content.review_id}/review_preview.gif?cb={int(cache_bust)}"
 

@@ -109,8 +109,9 @@ class DedupeRegistry:
             return False
         return iou(anchor, obj.box) < self.config.move_iou
 
-    def verdict(self, obj: TrackedObject, rule: LabelRule) -> Verdict:
-        notified = self.notified.get(obj.id)
+    def verdict(self, obj: TrackedObject, rule: LabelRule,
+                ignore_notified: bool = False) -> Verdict:
+        notified = None if ignore_notified else self.notified.get(obj.id)
         if notified is not None:
             if rule.realert_on_move and self._moved(notified.box, obj):
                 return Verdict(True, "moved")
