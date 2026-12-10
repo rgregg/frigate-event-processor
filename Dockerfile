@@ -1,24 +1,18 @@
-# Use a lightweight Python image
 FROM python:3.12-slim
 
-# Set a working directory inside the container
 WORKDIR /app
-
-# Copy the requirements file and install dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy the Python application into the container
 COPY src ./src
+ENV PYTHONPATH=/app/src \
+    PYTHONUNBUFFERED=1 \
+    FEP_CONFIG=/config/config.yaml
 
-WORKDIR /app/src
+VOLUME ["/config", "/data"]
+EXPOSE 8080
 
-# Add health check instruction
-ENV DOCKER_HEALTH_ENABLED=true
-ENV DOCKER_HEALTH_HOST=127.0.0.1
-ENV DOCKER_HEALTH_PORT=59123
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 CMD ["python", "/app/src/health_checker.py"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3); sys.exit(0)" || exit 1
 
-# Set the default command to run the app
-CMD ["python", "-m", "frigate_event_processor.main"]
-
+CMD ["python", "-m", "frigate_event_processor"]

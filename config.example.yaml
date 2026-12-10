@@ -1,0 +1,166 @@
+# frigate-event-processor config. Copy to /config/config.yaml.
+# Secrets come from the container environment via ${VAR}; never write them here.
+
+mqtt:
+  host: mqtt.lan
+  port: 1883
+  username: frigate
+  password: ${MQTT_PASSWORD}
+  topic_prefix: frigate          # subscribes to frigate/reviews and frigate/events (read only)
+  client_id: frigate-event-processor
+
+frigate:
+  # Internal API, used to look up tracked objects and fetch snapshots for the AI
+  # description. Inside the Frigate compose stack this is the unauthenticated
+  # port 5000.
+  url: http://frigate:5000
+  snapshot_height: 720
+
+home_assistant:
+  url: http://10.0.2.206:8123
+  token: ${HA_TOKEN}             # long-lived token for a dedicated HA user
+  notify_service: ticker.notify  # keeps Ticker routing/subscriptions
+  # Global pause: off = snoozed (HA's snooze automation turns it back on).
+  pause_entity: input_boolean.camerapushnotifications
+  # Silence button: HA's "Handle Silence Notification Action" automation keeps
+  # owning SILENCE_<key>; we read the resulting sensor (attribute until={key: epoch}).
+  silence_entity: sensor.frigate_silenced_cameras
+
+llm:
+  enabled: true
+  base_url: https://openrouter.ai/api/v1
+  api_key: ${OPENROUTER_KEY}
+  model: openai/gpt-5-mini
+  extra_body:
+    reasoning:
+      effort: minimal
+  max_chars: 300
+
+shadow:
+  # true = log every decision (and write decision_log) but do not call
+  # notify_service. Run next to the HA automation and compare.
+  enabled: true
+  # Optional: also deliver shadow pushes to a test device, e.g.
+  # notify.mobile_app_test_iphone.
+  test_service: null
+  # Call the LLM in shadow mode even without test_service, so the decision
+  # log shows real latency and what AI verification suppressed/relabelled.
+  # One call per alert that would have been pushed.
+  call_llm: true
+
+state_file: /data/state.json        # dedupe memory + throttle counts survive restarts
+decision_log: /data/decisions.jsonl # one JSON line per push / update / suppress
+health_port: 8080
+log_level: INFO
+
+engine:
+  frigate_public_url: https://frigate.dibbleapps.com
+  ha_public_url: https://ha.dibbleapps.com   # HA Frigate integration notification proxy
+  category: Frigate
+  silence_minutes: 30            # only used for the button label; HA applies it
+  image: snapshot.jpg            # per tracked object: snapshot.jpg | thumbnail.jpg
+
+  # Cameras in a group share one alert, one silence key and one throttle
+  # bucket. Ungrouped cameras key by camera name.
+  groups:
+    carport: [carport, carport_side, carport_side_wide]
+    porch: [porch, front_steps, front_door]
+    yard: [yard_wide, side_yard, side_yard_back, yard_north]
+
+  # Plain-language place each camera shows; it goes into the AI prompt so a
+  # carport is not described as a "porch" or "deck". passby_check asks the AI
+  # whether a vehicle is entering/leaving the property or just passing on the
+  # street, and suppresses pass-bys (needs ai_verify; fails open). Listed
+  # cameras are merged over these shipped defaults:
+  cameras:
+    carport:           {location: "the carport, the covered parking area beside the house"}
+    carport_side:      {location: "the side of the carport, looking down the driveway toward the street",
+                        passby_check: true}
+    carport_side_wide: {location: "a wide view of the driveway and carport, with the street in the background",
+                        passby_check: true}
+    porch:             {location: "the front porch by the front door"}
+    front_steps:       {location: "the front steps leading up to the porch"}
+    front_door:        {location: "the front door, looking out over the porch"}
+    yard_wide:         {location: "a wide view of the yard"}
+    side_yard:         {location: "the side yard beside the house"}
+    side_yard_back:    {location: "the back part of the side yard"}
+    yard_north:        {location: "the north end of the yard"}
+
+  merge_window_seconds: 30       # reviews in a group within this gap join one alert;
+                                 # if they arrive after the push they refresh it silently
+  # Only the first push of an incident alerts; a higher-priority label later
+  # in it updates the same notification silently (new AI text, same tag).
+  # Exception: the first person joining an incident that alerted for a vehicle.
+  person_alerts_after_vehicle: true
+  # People are followed house-wide: a person push while another incident (any
+  # group) pushed a person last seen at most this long ago updates that
+  # notification silently ("Person on Front Door, then Carport"). 0 = off.
+  person_thread_seconds: 120
+  vehicle_labels: [car, truck, bus, motorcycle, bicycle, boat]
+  # Push first, update passively: the alert goes out at once with the label,
+  # camera and this image (the HA proxy serves it; the engine does not wait
+  # for it). Snapshot + AI text follow as one silent update on the same tag.
+  first_image: thumbnail.jpg
+  max_updates_per_incident: 6    # silent updates per incident (AI text, escalations, folds)
+  # Frigate API calls for the AI image and object lookup. If the snapshot
+  # takes longer, the thumbnail (fetched in parallel) is used.
+  frigate_timeout_seconds: 1.0
+  image_timeout_seconds: 1.5     # longest wait for any image; without one, no AI text
+  ai_timeout_seconds: 8          # AI call; on timeout the alert keeps the snapshot, no text
+
+  dedupe:
+    match_iou: 0.5               # new object starting in a parked spot = same object
+    move_iou: 0.4                # below this overlap with its spot it has moved (departure)
+    parked_memory_hours: 24
+    notified_memory_hours: 12
+
+  throttle:                      # safety net; person is exempt (labels.person.throttle)
+    enabled: true
+    max_per_hour: 20
+    notice: true                 # one "<Group> alerts throttled" push per overflow
+
+  # AI verification: the same LLM call (JSON output) also answers "is there
+  # <label> in this image?" and names what is really there (one of the
+  # configured labels + extra_labels, or none).
+  #   visible            -> silent update with the AI text
+  #   not visible, none  -> retract: clear the alert (suppressed_by_ai, logged and counted)
+  #   not visible, other -> relabel: silent update with that label's title
+  #                         (a label without its own rule below is retracted)
+  #   unsure / timeout / error / unparsable -> the alert stays (fail open)
+  #   visible, more specific label (car -> usps) -> title "USPS van", car's rules
+  #   vehicle passing on the street (cameras.*.passby_check) -> retract (suppressed_passby)
+  # Silent updates (escalations, person thread, re-checks) ask the AI first.
+  # Skipped when Frigate already confirmed the object (recognised face, known plate).
+  ai_verify:
+    mode: enforce                # enforce | log_only (record, still push) | off
+    extra_labels: [dog, cat, deer, raccoon, fox, rabbit, bird, squirrel, bicycle, motorcycle]
+    rechecks: 1                  # an AI-retracted event may be re-checked this often
+    recheck_score_gain: 0.05     # ...when a new object joins or the snapshot's score rises this much
+
+  # Per-label behaviour. Unlisted labels use "*". Only review severity
+  # >= min_severity notifies, so detection-level labels (animals, bicycle on
+  # most cameras) stay silent until you set min_severity: detection.
+  # Shipped defaults (shown here; you only need to list what you change):
+  labels:
+    person:
+      priority: 100
+      settle_seconds: 0          # fetch the snapshot and call the AI right after the alert
+      ai: true
+      throttle: false
+      stationary_dedupe: false
+      realert_on_move: false
+    # Every label has ai_verify: true by default; verify_subject phrases the question.
+    package:  {priority: 80, settle_seconds: 2, ai: true, verify_subject: "a package or parcel"}
+    # Carriers also have title ("USPS"), vehicle_title ("USPS van", used when
+    # the logo is on a vehicle) and refines: [car, truck, package].
+    amazon:   {priority: 80, settle_seconds: 2}
+    ups:      {priority: 80, settle_seconds: 2}
+    usps:     {priority: 80, settle_seconds: 2}
+    fedex:    {priority: 80, settle_seconds: 2}
+    dhl:      {priority: 80, settle_seconds: 2, title: DHL, vehicle_title: DHL van}
+    car:      {priority: 50, settle_seconds: 2, ai: true, require_movement: true,
+               verify_subject: "a car or other vehicle"}
+    bicycle:  {priority: 40, settle_seconds: 2, require_movement: true}
+    "*":      {priority: 10, settle_seconds: 2, ai: true}
+    # Example: turn deer on later without code changes
+    # deer: {min_severity: detection, settle_seconds: 2}
