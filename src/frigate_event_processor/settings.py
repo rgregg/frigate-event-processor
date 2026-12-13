@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import ssl
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,17 @@ class MqttSettings:
     password: str | None = None
     topic_prefix: str = "frigate"
     client_id: str = "frigate-event-processor"
+    # TLS (e.g. port 8883). The broker certificate is checked against the
+    # system CAs, or tls_ca_certs, and must match ``host``.
+    tls: bool = False
+    tls_ca_certs: str | None = None
+
+
+def mqtt_tls_context(mqtt: MqttSettings) -> ssl.SSLContext | None:
+    """SSL context for aiomqtt, or None for plain TCP."""
+    if not mqtt.tls:
+        return None
+    return ssl.create_default_context(cafile=mqtt.tls_ca_certs)
 
 
 @dataclass

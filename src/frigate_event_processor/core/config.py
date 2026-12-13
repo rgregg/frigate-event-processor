@@ -32,6 +32,11 @@ class CameraConfig:
     # Ask the AI whether a vehicle is entering/leaving the property or just
     # passing on the street, and suppress pass-bys (fails open).
     passby_check: bool = False
+    # Do not notify for this camera while any of these Home Assistant
+    # entities is in the given state, e.g. {"person.ryan": "home"} for an
+    # indoor camera. Read live at decision time like pause/silence; an
+    # unreadable entity does not skip (fails open).
+    skip_when: dict[str, str] | None = None
 
 
 DEFAULT_CAMERAS: dict[str, CameraConfig] = {
@@ -301,7 +306,12 @@ class EngineConfig:
         if raw.get("cameras") is not None:
             cameras = dict(DEFAULT_CAMERAS)
             for name, values in raw["cameras"].items():
-                cameras[str(name)] = _dc_from(cameras.get(str(name), CameraConfig()), values or {})
+                cam = _dc_from(cameras.get(str(name), CameraConfig()), values or {})
+                if cam.skip_when is not None:
+                    if not isinstance(cam.skip_when, dict) or not cam.skip_when:
+                        raise ValueError(f"cameras.{name}.skip_when must map entity_id to state")
+                    cam = replace(cam, skip_when={str(k): str(v) for k, v in cam.skip_when.items()})
+                cameras[str(name)] = cam
             cfg.cameras = cameras
         if raw.get("vehicle_labels") is not None:
             cfg.vehicle_labels = tuple(normalize_label(x) for x in raw["vehicle_labels"])

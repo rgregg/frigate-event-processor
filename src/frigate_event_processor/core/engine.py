@@ -407,13 +407,41 @@ class NotificationEngine:
         return self.config.rule(label).priority
 
     # ================================================================ gates
-    async def _allowed(self, key: str) -> str | None:
-        """Live pause/silence check; returns the blocking reason or None."""
+    async def _allowed(self, incident: Incident) -> str | None:
+        """Live pause/silence/skip_when check; returns the blocking reason or None."""
         if not await self.home.notifications_enabled():
             return "paused"
-        if await self.home.silenced_until(key) > self.clock.now():
+        if await self.home.silenced_until(incident.key) > self.clock.now():
             return "silenced"
+        if await self._skipped(incident):
+            return "skipped"
         return None
+
+    async def _skipped(self, incident: Incident) -> bool:
+        """True when every camera in the incident has a ``skip_when`` rule
+        that matches right now (e.g. an indoor camera while someone is home).
+        A camera without a rule, or an unreadable entity, does not skip."""
+        cameras = {r.camera for r in incident.reviews.values()}
+        if not cameras:
+            return False
+        getter = getattr(self.home, "entity_state", None)
+        for camera in cameras:
+            rules = self.config.camera(camera).skip_when
+            if not rules or getter is None:
+                return False
+            matched = False
+            for entity, wanted in rules.items():
+                try:
+                    state = await getter(entity)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Reading %s for skip_when failed: %s", entity, exc)
+                    state = None
+                if state is not None and str(state) == str(wanted):
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
 
     def _person_thread(self, incident: Incident) -> Incident | None:
         """Another incident (any camera group) that pushed a person who was
@@ -448,7 +476,7 @@ class NotificationEngine:
     async def _gate(self, incident: Incident, label: str, rule: LabelRule,
                     label_objects: list[TrackedObject], alerting: bool = True) -> Decision:
         now = self.clock.now()
-        blocked = await self._allowed(incident.key)
+        blocked = await self._allowed(incident)
         if blocked:
             return Decision(False, blocked)
 
@@ -610,7 +638,7 @@ class NotificationEngine:
         answer = await self._describe(incident, label, rule, chosen, timing=timing,
                                       verify=verify, check_path=check_path)
         ai = self._judge(incident, label, chosen, verify, answer, check_path)
-        if await self._allowed(incident.key):
+        if await self._allowed(incident):
             return  # paused/silenced meanwhile: leave the notification alone
         if ai is not None and ai.get("applied") and (
                 ai["action"] in ("suppress", "passby")
@@ -679,7 +707,7 @@ class NotificationEngine:
             self.stats["suppressed"] += 1
             self._record(incident, label, "suppress", "update_cap", objects=objects, ai=ai)
             return
-        late = await self._allowed(incident.key)
+        late = await self._allowed(incident)
         if late:
             incident.last_suppression = late
             self._record(incident, label, "suppress", late, objects=objects, ai=ai)
@@ -869,7 +897,7 @@ class NotificationEngine:
             label = incident.notified_label
             if label is None or incident.busy():
                 return
-            if await self._allowed(incident.key):
+            if await self._allowed(incident):
                 return
             objects = await self._resolve_objects(incident)
             now = self.clock.now()
@@ -997,7 +1025,7 @@ class NotificationEngine:
         if not getattr(self.notifier, "wants_ai", self.notifier.delivers):
             timing.llm_outcome = "shadow"
             return None  # log-only shadow without call_llm: nobody would see the text
-        if await self._allowed(incident.key):
+        if await self._allowed(incident):
             timing.llm_outcome = "blocked"
             return None
         # The pass-by question needs the whole frame (street vs driveway).

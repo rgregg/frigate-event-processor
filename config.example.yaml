@@ -8,6 +8,10 @@ mqtt:
   password: ${MQTT_PASSWORD}
   topic_prefix: frigate          # subscribes to frigate/reviews and frigate/events (read only)
   client_id: frigate-event-processor
+  # TLS, e.g. port 8883 with a Let's Encrypt certificate. The certificate is
+  # checked against the system CAs (or tls_ca_certs) and must match host.
+  tls: false
+  tls_ca_certs: null
 
 frigate:
   # Internal API, used to look up tracked objects and fetch snapshots for the AI
@@ -85,6 +89,9 @@ engine:
     side_yard:         {location: "the side yard beside the house"}
     side_yard_back:    {location: "the back part of the side yard"}
     yard_north:        {location: "the north end of the yard"}
+    # skip_when: no push for this camera while any listed HA entity has the
+    # given state (read live like pause/silence; unreadable = no skip), e.g.
+    # kitchen: {location: "the kitchen", skip_when: {person.ryan: home}}
 
   merge_window_seconds: 30       # reviews in a group within this gap join one alert;
                                  # if they arrive after the push they refresh it silently

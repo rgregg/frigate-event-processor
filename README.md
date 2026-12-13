@@ -261,6 +261,11 @@ the house's cameras):
 |---|---|---|
 | `location` | a short description per camera | where the camera looks; added to the AI prompt so places are named correctly |
 | `passby_check` | true for carport_side, carport_side_wide | ask the AI whether a vehicle is just passing on the street, and suppress pass-bys |
+| `skip_when` | none | `{entity_id: state}`: no push for this camera while any listed entity is in that state (e.g. an indoor camera while someone is home). Read at decision time like pause/silence; an unreadable entity does not skip |
+
+MQTT over TLS: set `mqtt.tls: true` (and the TLS port, usually 8883). The
+broker certificate is checked against the system CAs, or `mqtt.tls_ca_certs`,
+and must match `mqtt.host`, so connect by the certificate's hostname.
 
 ## Code layout
 

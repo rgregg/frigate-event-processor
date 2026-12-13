@@ -34,6 +34,10 @@ class HomeState(Protocol):
     async def silenced_until(self, key: str) -> float:
         """Epoch seconds until which ``key`` is silenced (0 if not)."""
 
+    async def entity_state(self, entity_id: str) -> str | None:
+        """Current state of a Home Assistant entity (None if unknown or
+        unreadable). Used by per-camera ``skip_when`` rules."""
+
 
 class Notifier(Protocol):
     @property

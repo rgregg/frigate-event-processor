@@ -67,12 +67,16 @@ class FakeHome:
     def __init__(self) -> None:
         self.enabled = True
         self.silenced: dict[str, float] = {}
+        self.states: dict[str, str] = {}
 
     async def notifications_enabled(self) -> bool:
         return self.enabled
 
     async def silenced_until(self, key: str) -> float:
         return self.silenced.get(key, 0.0)
+
+    async def entity_state(self, entity_id: str) -> str | None:
+        return self.states.get(entity_id)
 
 
 class FakeNotifier:
