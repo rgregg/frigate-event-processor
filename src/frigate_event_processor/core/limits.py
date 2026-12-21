@@ -61,6 +61,12 @@ class Throttle:
     def record(self, key: str, now: float) -> None:
         self._window(key, now).append(now)
 
+    def unrecord(self, key: str, at: float) -> None:
+        """Take back a push recorded at ``at`` (it was retracted)."""
+        window = self.sent.get(key)
+        if window is not None and at in window:
+            window.remove(at)
+
     def to_dict(self) -> dict[str, Any]:
         return {"sent": {k: list(v) for k, v in self.sent.items()},
                 "notice_sent": dict(self.notice_sent)}

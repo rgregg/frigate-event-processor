@@ -133,6 +133,16 @@ Retracting sends `clear_notification` as the message with the alert's tag
 `frigate-<review>`. For a silent update (escalation, person thread, re-check)
 the AI runs first and a veto just skips it.
 
+A retraction takes back only that push. The tag can also carry a still-valid
+notification: the car alert that a person alert replaced, or a person-thread
+update from another camera. If the phone still shows the vetoed push, the
+last valid notification on the tag is put back silently, and the tag is only
+cleared when there is none. If a later push already replaced it, nothing is
+sent. The retraction also undoes the push's throttle count, notified objects
+and reviews, and the incident state, so street pass-bys and parked cars
+never fill the hourly throttle. A thread joiner whose alert was retracted
+before its own AI finished alerts on its own tag instead.
+
 - **Street pass-bys.** On cameras with `passby_check` (carport_side and
   carport_side_wide by default), the call also asks whether the vehicle is
   entering, leaving, parked, or just passing on the public street, and gets

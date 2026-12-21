@@ -180,6 +180,24 @@ class Incident:
         return list(dict.fromkeys(r.camera for r in self.reviews.values()))
 
 
+@dataclass
+class _Undo:
+    """What an alerting push changed, so a retraction can put it back."""
+    token: int
+    at: float
+    state: dict[str, Any]
+    throttled: bool
+    debounce: tuple[str, float | None]
+    new_reviews: set[str]
+
+
+UNDO_FIELDS = ("notified_priority", "notified_label", "first_alert_label", "person_alerted",
+               "person_pushed", "person_origin", "place", "subject", "description",
+               "image_object_id")
+TAG_HISTORY_MAX = 200  # tags whose sent notifications are remembered
+MAX_TAG_NOTES = 16     # notifications remembered per tag
+
+
 class NotificationEngine:
     def __init__(
         self,
@@ -209,10 +227,14 @@ class NotificationEngine:
         self.registry = DedupeRegistry(config.dedupe)
         self.debounce = Debounce()
         self.throttle = Throttle(config.throttle)
+        # Per tag, the notifications sent on it as (push token, notification),
+        # oldest first: a retraction puts back what was there before.
+        self.tag_history: dict[str, list[tuple[int, Notification]]] = {}
+        self._tokens = 0
         self.tasks: set[asyncio.Task] = set()
         self._api_misses: dict[str, float] = {}
         self.stats: dict[str, int] = {
-            "pushes": 0, "updates": 0, "suppressed": 0, "llm_calls": 0,
+            "pushes": 0, "updates": 0, "suppressed": 0, "llm_calls": 0, "send_failed": 0,
             # AI verification: answers judged, and what they led to
             "ai_checked": 0, "ai_suppress": 0, "ai_relabel": 0,
             "ai_would_suppress": 0, "ai_would_relabel": 0,
@@ -584,11 +606,12 @@ class NotificationEngine:
                                 decision: Decision, chosen: TrackedObject | None,
                                 verify: str, check_path: bool, start: float) -> None:
         # ---- 1. alert now, with what is ready
+        undo = self._snapshot(incident, label, rule)
         self._commit(incident, label, label, rule, True, decision, label_objects, chosen, None)
         incident.description = None
         await self._push(incident, label, chosen, None, passive=False, reason="alert",
                          timing=Timing(llm_outcome="pending"), started=start,
-                         image=self.config.first_image)
+                         image=self.config.first_image, token=undo.token)
 
         # ---- 2. settle for a better snapshot, then the AI text/verdict;
         # one silent update carries both (snapshot only if there is no AI).
@@ -605,7 +628,7 @@ class NotificationEngine:
                 # Frigate has meanwhile marked it as parked where it was first
                 # seen (a re-tracked parked car): take the alert back.
                 await self._retract(incident, label, objects, label_objects, timing, start,
-                                    reason="stationary")
+                                    undo, reason="stationary")
                 return
         answer = await self._describe(incident, label, rule, chosen, timing=timing,
                                       verify=verify, check_path=check_path)
@@ -615,7 +638,7 @@ class NotificationEngine:
         if ai is not None and ai.get("applied") and (
                 ai["action"] in ("suppress", "passby")
                 or (ai["action"] == "relabel" and ai.get("silent"))):
-            await self._retract(incident, label, objects, label_objects, timing, start, ai=ai)
+            await self._retract(incident, label, objects, label_objects, timing, start, undo, ai=ai)
             return
         push_label = label
         if ai is not None and ai.get("applied") and ai["action"] == "relabel":
@@ -637,7 +660,7 @@ class NotificationEngine:
             return
         reason = "relabel" if push_label != label else ("ai_text" if description else "snapshot")
         await self._push(incident, label, chosen, description, passive=True, reason=reason,
-                         timing=timing, started=start, ai=ai)
+                         timing=timing, started=start, ai=ai, token=undo.token)
 
     async def _verify_then_push(self, incident: Incident, label: str, rule: LabelRule,
                                 objects: list[TrackedObject], label_objects: list[TrackedObject],
@@ -674,6 +697,11 @@ class NotificationEngine:
                     return
                 decision = redo
 
+        if not alerting and self._alerting(incident, push_label):
+            # What this would have updated was taken back meanwhile (the
+            # person thread's alert, vetoed by its AI): alert on its own.
+            logger.info("Incident %s: the notification to update is gone; alerting", incident.id)
+            alerting = True
         if not alerting and not self._can_update(incident):
             incident.last_suppression = "update_cap"
             self.stats["suppressed"] += 1
@@ -692,11 +720,19 @@ class NotificationEngine:
                          **({"thread": thread.id} if thread is not None else {}))
 
     async def _retract(self, incident: Incident, label: str, objects: list[TrackedObject],
-                       label_objects: list[TrackedObject], timing: Timing, start: float, *,
-                       ai: dict[str, Any] | None = None, reason: str | None = None) -> None:
+                       label_objects: list[TrackedObject], timing: Timing, start: float,
+                       undo: _Undo, *, ai: dict[str, Any] | None = None,
+                       reason: str | None = None) -> None:
         """An alert already on the phone turned out wrong (AI veto, or a
-        parked object after all): clear it, and undo what the push used up so
-        the event can be re-checked or alert when it really moves."""
+        parked object after all): take it back, and undo what the push used
+        up (notified objects, throttle, the incident's state) so the event can
+        be re-checked or alert when it really moves.
+
+        The tag can carry other, still valid notifications: the vehicle alert
+        a person alert replaced, or a person-thread update from another
+        camera. Only this push's notifications are taken back: if the phone
+        still shows one of them, the last valid one before it is put back
+        silently, and the tag is cleared only when there is none."""
         tag = f"frigate-{incident.tag_review_id}"
         extra = {"timing": timing.as_dict(self._since_review_start(incident),
                                           self.clock.now() - start), "tag": tag}
@@ -710,15 +746,44 @@ class NotificationEngine:
         for oid in incident.marked_ids:
             self.registry.notified.pop(oid, None)
         incident.marked_ids = set()
-        incident.notified_priority = None
-        incident.first_alert_label = None
-        incident.person_alerted = False
-        incident.person_pushed = False
-        incident.person_origin = None
-        incident.subject = incident.description = None
+        for name, value in undo.state.items():
+            setattr(incident, name, value)
+        if undo.throttled:
+            self.throttle.unrecord(incident.key, undo.at)
+        debounce_key, debounce_at = undo.debounce
+        if debounce_at is None:
+            self.debounce.last.pop(debounce_key, None)
+        else:
+            self.debounce.last[debounce_key] = debounce_at
+        for review_id in undo.new_reviews:
+            self.registry.notified_reviews.pop(review_id, None)
+        history = self.tag_history.get(tag, [])
+        showing_ours = bool(history) and history[-1][0] == undo.token
+        rest = [(t, n) for t, n in history if t != undo.token]
+        self.tag_history[tag] = rest
+        if not showing_ours:
+            logger.info("Retracted push on %s was already replaced; nothing to take back", tag)
+            return
+        if rest:
+            logger.info("Retract on %s: putting back the earlier notification", tag)
+            await self._send(rest[-1][1].as_passive())
+            return
         await self._send(Notification(title="", message="clear_notification",
                                       data={"tag": tag}, category=self.config.category,
                                       kind="clear"))
+
+    def _snapshot(self, incident: Incident, label: str, rule: LabelRule) -> _Undo:
+        """Call right before an alerting push's commit."""
+        self._tokens += 1
+        now = self.clock.now()
+        debounce_key = self.debounce._key(incident.key, label)
+        return _Undo(
+            token=self._tokens, at=now,
+            state={name: getattr(incident, name) for name in UNDO_FIELDS},
+            throttled=rule.throttle,
+            debounce=(debounce_key, self.debounce.last.get(debounce_key)),
+            new_reviews={r for r in incident.reviews if not self.registry.review_notified(r)},
+        )
 
     def _can_update(self, incident: Incident) -> bool:
         return incident.updates < self.config.max_updates_per_incident
@@ -784,7 +849,10 @@ class NotificationEngine:
         if any(label in r.verified for r in incident.reviews.values()):
             return True
         sub_labels = {s for r in incident.reviews.values() for s in r.sub_labels}
-        return bool(obj is not None and obj.matches(label) and obj.sub_label
+        # Only a name (face, known plate) confirms; an attribute sub-label
+        # such as a carrier logo does not say the label itself is right.
+        name = self._name_of(obj)
+        return bool(obj is not None and obj.matches(label) and name
                     and obj.sub_label in sub_labels)
 
     def _should_verify(self, incident: Incident, label: str, rule: LabelRule,
@@ -1072,7 +1140,7 @@ class NotificationEngine:
                     description: str | None, *, passive: bool, reason: str,
                     timing: Timing | None = None, started: float | None = None,
                     ai: dict[str, Any] | None = None, image: str | None = None,
-                    **extra: Any) -> None:
+                    token: int | None = None, **extra: Any) -> None:
         if description:
             incident.description = description
         description = incident.description  # an update keeps the AI text it has
@@ -1097,13 +1165,26 @@ class NotificationEngine:
                     "update" if passive else "push", reason, note.tag,
                     timing_dict["since_trigger"], timing_dict["since_review_start"], timing.wait,
                     timing.image, timing.image_source, timing.llm, timing.llm_outcome)
-        await self._send(note)
+        if token is None:
+            self._tokens += 1
+            token = self._tokens
+        if not await self._send(note):
+            self._record(incident, label, "send_failed", reason, tag=note.tag)
+            return
+        history = self.tag_history.setdefault(note.tag, [])
+        history.append((token, note))
+        del history[:-MAX_TAG_NOTES]
+        while len(self.tag_history) > TAG_HISTORY_MAX:
+            self.tag_history.pop(next(iter(self.tag_history)))
 
-    async def _send(self, note: Notification) -> None:
+    async def _send(self, note: Notification) -> bool:
         try:
             await self.notifier.send(note)
         except Exception as exc:  # noqa: BLE001
+            self.stats["send_failed"] += 1
             logger.error("Sending notification %s failed: %s", note.tag, exc)
+            return False
+        return True
 
     # ============================================================ reporting
     def _record(self, incident: Incident, label: str, action: str, reason: str, *,

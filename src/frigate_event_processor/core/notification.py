@@ -54,6 +54,12 @@ class Notification:
     def tag(self) -> str:
         return str(self.data.get("tag", ""))
 
+    def as_passive(self) -> "Notification":
+        """The same content as a silent update (to put it back on the phone)."""
+        data = {**self.data, "push": {"interruption-level": "passive", "sound": "none"}}
+        return Notification(title=self.title, message=self.message, data=data,
+                            category=self.category, passive=True, kind="update")
+
     def service_payload(self) -> dict[str, Any]:
         """Body for ``ticker.notify`` (category/title/message/data).
 

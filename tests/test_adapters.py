@@ -278,3 +278,17 @@ def test_shadow_notifier_wants_ai_switch():
     assert ShadowNotifier().wants_ai is False
     assert ShadowNotifier(call_llm=True).wants_ai is True
     assert settings_from_dict({}).shadow.call_llm is True
+
+
+def test_decision_log_rotates(tmp_path):
+    from frigate_event_processor.adapters.persistence import JsonlDecisionLog
+
+    path = tmp_path / "decisions.jsonl"
+    log = JsonlDecisionLog(str(path), max_bytes=200, backups=2)
+    for i in range(40):
+        log.record({"i": i, "pad": "x" * 20})
+    assert path.exists() and path.stat().st_size < 200 + 64
+    assert (tmp_path / "decisions.jsonl.1").exists() and (tmp_path / "decisions.jsonl.2").exists()
+    assert not (tmp_path / "decisions.jsonl.3").exists()
+    last = path.read_text().strip().splitlines()[-1]
+    assert '"i": 39' in last

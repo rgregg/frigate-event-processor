@@ -49,15 +49,36 @@ class JsonlDecisionLog:
     """Appends one JSON line per decision (push / update / suppress) so a
     shadow run can be compared with what the HA automation sent."""
 
-    def __init__(self, path: str | None) -> None:
+    def __init__(self, path: str | None, *, max_bytes: int = 20_000_000,
+                 backups: int = 3) -> None:
         self.path = path
+        self.max_bytes = max_bytes
+        self.backups = backups
         if path:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
+
+    def _rotate(self) -> None:
+        """decisions.jsonl -> .1 -> .2 ... once it passes ``max_bytes``."""
+        assert self.path
+        try:
+            if os.path.getsize(self.path) < self.max_bytes:
+                return
+        except OSError:
+            return
+        for i in range(self.backups - 1, 0, -1):
+            src = f"{self.path}.{i}"
+            if os.path.exists(src):
+                os.replace(src, f"{self.path}.{i + 1}")
+        if self.backups > 0:
+            os.replace(self.path, f"{self.path}.1")
+        else:
+            os.unlink(self.path)
 
     def record(self, decision: dict[str, Any]) -> None:
         if not self.path:
             return
         try:
+            self._rotate()
             with open(self.path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(decision, default=str) + "\n")
         except OSError as exc:
