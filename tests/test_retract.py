@@ -201,3 +201,52 @@ def test_failed_send_is_recorded_and_not_counted_as_shown():
         # Nothing reached the phone, so the veto has nothing to clear.
         assert h.engine.tag_history.get("frigate-r1", []) == []
     run(scenario())
+
+
+def drifting(h: Harness) -> None:
+    """Like a real clock: every now() call returns a slightly later time."""
+    import itertools
+
+    ticks = itertools.count()
+    virtual = h.clock.now
+    h.clock.now = lambda: virtual() + next(ticks) * 1e-6  # type: ignore[method-assign]
+
+
+def test_throttle_undo_holds_when_the_clock_moves_between_calls():
+    async def scenario():
+        h = Harness(EngineConfig.from_dict({"throttle": {"max_per_hour": 2}}))
+        drifting(h)
+        passby = answer("yes", "car", "An SUV drives past.", path="passing")
+        h.llm.responses = [passby, passby, passby]
+        for i in range(3):
+            await h.obj(event(f"s{i}", "carport_side", "car", start=h.now,
+                              box=[200.0 * i, 0, 200.0 * i + 100, 100]))
+            await h.review("new", review_data(f"rs{i}", "carport_side", start=h.now,
+                                              detections=[f"s{i}"], objects=["car"]))
+            await h.wait(20)
+            await h.review("end", review_data(f"rs{i}", "carport_side", start=h.now - 20,
+                                              detections=[f"s{i}"], objects=["car"],
+                                              end=h.now))
+            await h.wait(60)
+        assert len(h.notifier.clears) == 3
+        assert len(h.engine.throttle.sent.get("carport", [])) == 0
+        h.llm.responses = [CAR_OK]
+        await h.obj(event("c9", "carport", "car", start=h.now, box=[600, 300, 800, 500]))
+        await h.review("new", review_data("r9", "carport", start=h.now, detections=["c9"],
+                                          objects=["car"]))
+        await h.finish()
+        assert h.notifier.buzzes[-1].data["tag"] == "frigate-r9"
+        assert len(h.engine.throttle.sent["carport"]) == 1
+    run(scenario())
+
+
+def test_restore_holds_when_the_clock_moves_between_calls():
+    async def scenario():
+        h = Harness()
+        drifting(h)
+        h.llm.responses = [CAR_OK, NO_PERSON]
+        await car_then_person(h, gap=10)
+        assert h.notifier.clears == []
+        assert h.notifier.last.title == "Car on Carport" and h.notifier.last.passive
+        assert len(h.engine.throttle.sent["carport"]) == 1  # the car only
+    run(scenario())

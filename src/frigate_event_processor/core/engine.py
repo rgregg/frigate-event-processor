@@ -561,11 +561,14 @@ class NotificationEngine:
 
     def _commit(self, incident: Incident, label: str, push_label: str, push_rule: LabelRule,
                 alerting: bool, decision: Decision, label_objects: list[TrackedObject],
-                chosen: TrackedObject | None, ai: dict[str, Any] | None) -> Incident | None:
+                chosen: TrackedObject | None, ai: dict[str, Any] | None,
+                now: float | None = None) -> Incident | None:
         """Bookkeeping for a push that is about to go out; returns the person
-        thread it joins, if any."""
+        thread it joins, if any. ``now`` is the snapshot's time for an
+        alerting push, so a retraction can take back exactly that record."""
         incident.last_suppression = None
-        now = self.clock.now()
+        if now is None:
+            now = self.clock.now()
         self.debounce.record(incident.key, push_label, now)
         if alerting and push_rule.throttle:
             self.throttle.record(incident.key, now)
@@ -607,7 +610,8 @@ class NotificationEngine:
                                 verify: str, check_path: bool, start: float) -> None:
         # ---- 1. alert now, with what is ready
         undo = self._snapshot(incident, label, rule)
-        self._commit(incident, label, label, rule, True, decision, label_objects, chosen, None)
+        self._commit(incident, label, label, rule, True, decision, label_objects, chosen, None,
+                     now=undo.at)
         incident.description = None
         await self._push(incident, label, chosen, None, passive=False, reason="alert",
                          timing=Timing(llm_outcome="pending"), started=start,
