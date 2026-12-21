@@ -1,0 +1,9 @@
+[project]
+name = "frigate-event-processor"
+version = "2.0.0"
+description = "Frigate review notification engine (one push per event, AI text, Home Assistant delivery)"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

@@ -1,0 +1,41 @@
+name: Python Tests
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: pytest -q
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image (no push)
+        run: docker build . --file Dockerfile --tag frigate-event-processor:ci
+      - name: Validate example config inside the image
+        run: |
+          docker run --rm -e MQTT_PASSWORD=x -e HA_TOKEN=x -e OPENROUTER_KEY=x \
+            -v "$PWD/config.example.yaml:/config/config.yaml:ro" \
+            frigate-event-processor:ci python -m frigate_event_processor --check

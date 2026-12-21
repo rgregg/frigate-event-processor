@@ -1,0 +1,14 @@
+# Example Komodo stack entry, next to Frigate. Not deployed by this repo.
+services:
+  frigate-notify:
+    image: rgregg/frigate-event-processor:latest
+    container_name: frigate-notify
+    restart: unless-stopped
+    environment:
+      MQTT_PASSWORD: ${MQTT_PASSWORD}
+      HA_TOKEN: ${HA_TOKEN}
+      OPENROUTER_KEY: ${OPENROUTER_KEY}
+      TZ: America/Los_Angeles
+    volumes:
+      - ./frigate-notify/config.yaml:/config/config.yaml:ro
+      - ./frigate-notify/data:/data
