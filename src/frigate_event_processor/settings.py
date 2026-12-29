@@ -108,7 +108,7 @@ class Settings:
     decision_log: str | None = "/data/decisions.jsonl"
     health_port: int | None = 8080
     log_level: str = "INFO"
-    # The log also goes to this rotating file (stdout stays), so it survives
+    # The log also goes to this rotating file (stderr stays), so it survives
     # the container being replaced: keep it on the /data volume. null: off.
     log_file: str | None = "/data/logs/frigate-event-processor.log"
     log_file_max_bytes: int = 10 * 1024 * 1024

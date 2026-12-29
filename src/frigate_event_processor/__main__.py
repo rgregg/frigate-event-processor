@@ -228,9 +228,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def add_log_file(settings: Settings) -> logging.Handler | None:
-    """Also log to a rotating file (same format as stdout) so the log
+    """Also log to a rotating file (same format as stderr) so the log
     survives a redeploy that replaces the container. A file that cannot be
-    opened only costs a warning: stdout logging carries on."""
+    opened only costs a warning: stderr logging carries on."""
     if not settings.log_file:
         return None
     path = settings.log_file
