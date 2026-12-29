@@ -1118,22 +1118,30 @@ class NotificationEngine:
                 return await self._timed(call, limit)
             except asyncio.TimeoutError:
                 kind, retryable, detail = "timeout", True, f"attempt_limit={limit:.1f}s"
-                self.stats["llm_timeouts"] = self.stats.get("llm_timeouts", 0) + 1
+                backoff = 0.0
             except DescriberError as exc:
                 kind, retryable, detail = exc.kind, exc.retryable, str(exc)[:200]
+                # A rate limit needs a pause; honour Retry-After when given.
+                backoff = (exc.retry_after if exc.retry_after is not None
+                           else 1.0 if kind == "http_429" else 0.0)
             except Exception as exc:  # noqa: BLE001 - LLM/network
-                kind, retryable, detail = type(exc).__name__, False, str(exc)[:200]
+                kind, retryable, detail, backoff = type(exc).__name__, False, str(exc)[:200], 0.0
             elapsed = self.clock.now() - t0
             left = deadline - self.clock.now()
-            if retryable and attempt <= cfg.ai_retries and left >= cfg.ai_min_retry_seconds:
+            if (retryable and attempt <= cfg.ai_retries
+                    and left - backoff >= cfg.ai_min_retry_seconds):
                 self.stats["llm_retries"] = self.stats.get("llm_retries", 0) + 1
                 logger.info("AI call for %s failed (kind=%s attempt=%d elapsed=%.1fs); "
-                            "retrying with %.1fs left", object_id, kind, attempt, elapsed, left)
+                            "retrying in %.1fs with %.1fs left", object_id, kind, attempt,
+                            elapsed, backoff, left - backoff)
+                if backoff > 0:
+                    await self.clock.sleep(backoff)
                 continue
             timing.llm = elapsed
             timing.llm_outcome = "timeout" if kind == "timeout" else "error"
-            if kind != "timeout":
-                self.stats["llm_errors"] = self.stats.get("llm_errors", 0) + 1
+            # Counted once per call that produced no text, not per attempt.
+            stat = "llm_timeouts" if kind == "timeout" else "llm_errors"
+            self.stats[stat] = self.stats.get(stat, 0) + 1
             self._log_no_text(object_id, kind, attempt, elapsed, detail)
             return _NO_TEXT
 

@@ -195,3 +195,47 @@ def test_adapter_network_error_is_retryable():
             await _describer(handler).describe("p", [b"\xff\xd8image"])
         assert info.value.kind == "connection" and info.value.retryable
     run(scenario())
+
+
+def test_rate_limit_waits_for_retry_after_before_the_retry():
+    async def scenario():
+        h = Harness()
+        scripted(h, [("raise", DescriberError("http_429", retryable=True, retry_after=4.0))])
+        await car(h)
+        await h.finish()
+        t = ai_timing(h)
+        assert t["llm_attempts"] == 2 and t["llm"] == 4.0
+        assert h.notifier.last.message == "A person walks up to the door."
+    run(scenario())
+
+
+def test_retry_after_longer_than_the_budget_skips_the_retry():
+    async def scenario():
+        h = Harness()
+        scripted(h, [("raise", DescriberError("http_429", retryable=True, retry_after=30.0))])
+        await car(h)
+        await h.finish()
+        assert len(h.llm.calls) == 1 and h.engine.stats["llm_errors"] == 1
+    run(scenario())
+
+
+def test_a_recovered_timeout_is_not_counted_as_a_timeout():
+    async def scenario():
+        h = Harness()
+        scripted(h, [("delay", 30.0), ("delay", 1.0)])
+        await car(h)
+        await h.finish()
+        assert h.engine.stats.get("llm_timeouts", 0) == 0
+        assert h.engine.stats["llm_retries"] == 1
+    run(scenario())
+
+
+def test_adapter_reads_retry_after():
+    def handler(request):
+        return httpx.Response(429, headers={"Retry-After": "2"}, json={"error": "slow down"})
+
+    async def scenario():
+        with pytest.raises(DescriberError) as info:
+            await _describer(handler).describe("p", [b"\xff\xd8image"])
+        assert info.value.retry_after == 2.0 and info.value.retryable
+    run(scenario())

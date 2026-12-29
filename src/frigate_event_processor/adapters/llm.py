@@ -54,7 +54,8 @@ class OpenAICompatibleDescriber:
         if resp.status_code >= 400:
             status = resp.status_code
             raise DescriberError(f"http_{status}", retryable=status == 429 or status >= 500,
-                                 detail=_error_text(resp))
+                                 detail=_error_text(resp),
+                                 retry_after=_retry_after(resp))
         try:
             data = resp.json()
         except ValueError as exc:
@@ -82,3 +83,12 @@ def _error_text(resp: httpx.Response) -> str:
     except (ValueError, AttributeError):
         text = resp.text
     return str(text or "")[:200]
+
+
+def _retry_after(resp: httpx.Response) -> float | None:
+    """Retry-After in seconds (the HTTP-date form is not used by providers)."""
+    try:
+        value = float(resp.headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    return value if value >= 0 else None

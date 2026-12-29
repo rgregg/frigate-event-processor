@@ -54,7 +54,7 @@ shadow:
 
 state_file: /data/state.json        # dedupe memory + throttle counts survive restarts
 decision_log: /data/decisions.jsonl # one JSON line per push / update / suppress
-# Log also written here (stdout stays); on the /data volume it survives a
+# Log also written here (stderr/container log stays); on the /data volume it survives a
 # redeploy. Rotates at log_file_max_bytes, keeping log_file_backups old files.
 log_file: /data/logs/frigate-event-processor.log
 log_file_max_bytes: 10485760

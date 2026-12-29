@@ -209,7 +209,8 @@ docker run --rm -e MQTT_PASSWORD=... -e HA_TOKEN=... -e OPENROUTER_KEY=... \
 See `docker-compose.example.yml` for a Komodo stack entry next to Frigate.
 The health endpoint is `GET :8080/` and returns 200 once MQTT is connected.
 
-The log goes to stdout and also to `/data/logs/frigate-event-processor.log`
+The log goes to stderr (the container log) and also to
+`/data/logs/frigate-event-processor.log`
 (`log_file`; rotates at 10 MB, 5 old files kept), so with `/data` on a volume
 it survives a redeploy that replaces the container. Set `log_file: null` to
 turn it off.
