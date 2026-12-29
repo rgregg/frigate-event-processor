@@ -748,13 +748,22 @@ class NotificationEngine:
         incident.person_origin = None
         incident.subject = incident.description = None
         title, incident.pushed_title = incident.pushed_title, None
+        notes: list[Notification] = []
         if self.config.retract_mode == "replace_then_clear":
-            await self._send(build_withdrawal(
-                self.config, tag=tag, title=title, review_id=incident.tag_review_id or "",
-                reason="ai" if ai is not None else (reason or "retract")))
-        await self._send(Notification(title="", message="clear_notification",
-                                      data={"tag": tag}, category=self.config.category,
-                                      kind="clear"))
+            why = ("passby" if ai is not None and ai.get("action") == "passby"
+                   else "ai" if ai is not None else (reason or "retract"))
+            notes.append(build_withdrawal(self.config, tag=tag, title=title,
+                                          review_id=incident.tag_review_id or "", reason=why))
+        notes.append(Notification(title="", message="clear_notification",
+                                  data={"tag": tag}, category=self.config.category,
+                                  kind="clear"))
+        # The state above is already undone, so both sends must finish even
+        # if a higher-priority label cancels this task meanwhile.
+        await asyncio.shield(self._send_all(notes))
+
+    async def _send_all(self, notes: list[Notification]) -> None:
+        for note in notes:
+            await self._send(note)
 
     def _can_update(self, incident: Incident) -> bool:
         return incident.updates < self.config.max_updates_per_incident

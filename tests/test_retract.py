@@ -56,6 +56,7 @@ def test_ai_veto_replaces_silently_then_clears():
         assert withdraw.message == "Withdrawn: the AI check found nothing to alert on."
         assert withdraw.passive and withdraw.category == "Cabin"
         assert withdraw.data["push"] == {"interruption-level": "passive", "sound": "none"}
+        assert withdraw.data["alert_once"] is True
         assert "image" not in withdraw.data and "actions" not in withdraw.data
         assert withdraw.data["url"] == "https://frigate.dibbleapps.com/review?id=r1"
         payload = withdraw.service_payload()
@@ -79,6 +80,33 @@ def test_stationary_retraction_says_it_was_parked():
         assert len(withdraw) == 1
         assert withdraw[0].title == "Car on Carport (withdrawn)"
         assert withdraw[0].message == "Withdrawn: it was already parked there."
+    run(scenario())
+
+
+def test_clear_still_goes_out_if_the_task_is_cancelled_mid_withdrawal():
+    """The retraction has already undone the incident's state, so a
+    cancellation (e.g. a higher-priority label escalating) while the
+    withdrawal is in flight must not lose the clear."""
+    async def scenario():
+        h = Harness()
+        h.llm.text = ai_no()
+        sent = h.notifier.sent
+        orig = h.notifier.send
+
+        async def slow_send(note):
+            if note.kind == "withdraw":
+                await h.clock.sleep(1)
+            await orig(note)
+        h.notifier.send = slow_send
+        await person_alert(h)
+        for _ in range(20):  # until the withdrawal is in flight
+            await h.clock.advance(0.5)
+            if h.engine.tasks and len(sent) == 1 and h.llm.calls:
+                break
+        for task in list(h.engine.tasks):
+            task.cancel()
+        await h.finish()
+        assert [n.kind for n in sent] == ["alert", "withdraw", "clear"]
     run(scenario())
 
 

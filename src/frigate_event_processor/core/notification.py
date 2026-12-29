@@ -158,12 +158,14 @@ def build_withdrawal(config: EngineConfig, *, tag: str, title: str | None,
     back the clear_notification that follows it (a background push).
     """
     review_url = f"{config.frigate_public_url.rstrip('/')}/review?id={review_id}"
-    message = ("Withdrawn: it was already parked there." if reason == "stationary"
-               else "Withdrawn: the AI check found nothing to alert on.")
+    message = {"stationary": "Withdrawn: it was already parked there.",
+               "passby": "Withdrawn: it was only passing by."}.get(
+                   reason, "Withdrawn: the AI check found nothing to alert on.")
     return Notification(
         title=f"{title} (withdrawn)" if title else "Alert withdrawn",
         message=message,
-        data={"tag": tag, "url": review_url, "clickAction": review_url,
+        # alert_once: Android replaces a shown notification without sound.
+        data={"tag": tag, "url": review_url, "clickAction": review_url, "alert_once": True,
               "push": {"interruption-level": "passive", "sound": "none"}},
         category=config.category,
         passive=True,
