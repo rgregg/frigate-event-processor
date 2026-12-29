@@ -82,7 +82,7 @@ def test_ai_says_no_person_suppresses_and_counts():
         await person_alert(h)
         await h.finish()
         # The alert went out at once; the veto clears it from the phone.
-        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear"]
         assert h.notifier.clears == ["frigate-r1"]
         sup = decisions(h, "retract")
         assert len(sup) == 1 and sup[0]["reason"] == "suppressed_by_ai"
@@ -156,7 +156,7 @@ def test_ai_relabel_to_label_without_a_rule_is_silent():
         h.llm.text = answer("no", "deer", reason="a deer, not a person")
         await person_alert(h, camera="yard_wide")
         await h.finish()
-        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear"]
         sup = decisions(h, "retract")[0]
         assert sup["reason"] == "ai_relabel_silent" and sup["ai"]["ai_label"] == "deer"
     run(scenario())
@@ -274,13 +274,13 @@ def test_suppressed_incident_rechecked_once_when_a_new_object_joins():
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
         await h.review("new", r1)
         await h.wait(3)
-        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear"]
         await h.obj(event("p2", "porch", "person", start=h.now, box=[300, 100, 400, 400]))
         r2 = review_data("r1", "porch", start=T0, detections=["p1", "p2"], objects=["person"])
         await h.review("update", r2, r1)
         await h.finish()
         # The re-check asks the AI first: no second buzz unless it confirms.
-        assert [n.kind for n in h.notifier.sent] == ["alert", "clear", "alert"]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear", "alert"]
         assert h.notifier.last.message == "Now a person."
         assert len(h.llm.calls) == 2 and h.engine.stats["ai_rechecks"] == 1
     run(scenario())
@@ -303,7 +303,7 @@ def test_rechecks_are_bounded():
             await h.review("update", cur, prev)
             prev = cur
         await h.finish()
-        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]  # re-check vetoed too
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear"]  # re-check vetoed too
         assert len(h.llm.calls) == 2  # first check + one re-check
         assert h.engine.stats["ai_rechecks"] == 1
     run(scenario())
@@ -321,7 +321,7 @@ def test_better_snapshot_triggers_recheck_small_gain_does_not():
         assert len(h.llm.calls) == 1
         await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX, top_score=0.90))
         await h.finish()
-        assert [n.kind for n in h.notifier.sent] == ["alert", "clear", "alert"]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear", "alert"]
         assert h.notifier.last.message == "Clearer now."
         assert len(h.llm.calls) == 2
     run(scenario())

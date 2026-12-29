@@ -48,17 +48,11 @@ class Notification:
     data: dict[str, Any] = field(default_factory=dict)
     category: str = "Frigate"
     passive: bool = False
-    kind: str = "alert"  # alert | update | throttle | clear
+    kind: str = "alert"  # alert | update | withdraw | throttle | clear
 
     @property
     def tag(self) -> str:
         return str(self.data.get("tag", ""))
-
-    def as_passive(self) -> "Notification":
-        """The same content as a silent update (to put it back on the phone)."""
-        data = {**self.data, "push": {"interruption-level": "passive", "sound": "none"}}
-        return Notification(title=self.title, message=self.message, data=data,
-                            category=self.category, passive=True, kind="update")
 
     def service_payload(self) -> dict[str, Any]:
         """Body for ``ticker.notify`` (category/title/message/data).
@@ -72,9 +66,11 @@ class Notification:
                                    "message": self.message, "data": self.data}
         if self.passive or self.kind == "clear":
             payload["critical"] = False
-        if self.kind == "clear":
-            # Companion-app command: removes the notification with this tag.
-            # (ticker.clear_notification only clears Ticker's own smart tags.)
+        if self.kind in ("clear", "withdraw"):
+            # No action buttons: stops Ticker adding its category action set.
+            # A clear is the companion-app command that removes the
+            # notification with this tag. (ticker.clear_notification would
+            # not do: it only clears Ticker's own smart tags.)
             payload["actions"] = "none"
         return payload
 
@@ -151,6 +147,29 @@ def build_alert(
         category=config.category,
         passive=passive,
         kind="update" if passive else "alert",
+    )
+
+
+def build_withdrawal(config: EngineConfig, *, tag: str, title: str | None,
+                     review_id: str, reason: str) -> Notification:
+    """Silent same-tag replacement for an alert that was taken back.
+
+    Replacing by tag is an ordinary push, so it lands even when iOS holds
+    back the clear_notification that follows it (a background push).
+    """
+    review_url = f"{config.frigate_public_url.rstrip('/')}/review?id={review_id}"
+    message = {"stationary": "Withdrawn: it was already parked there.",
+               "passby": "Withdrawn: it was only passing by."}.get(
+                   reason, "Withdrawn: the AI check found nothing to alert on.")
+    return Notification(
+        title=f"{title} (withdrawn)" if title else "Alert withdrawn",
+        message=message,
+        # alert_once: Android replaces a shown notification without sound.
+        data={"tag": tag, "url": review_url, "clickAction": review_url, "alert_once": True,
+              "push": {"interruption-level": "passive", "sound": "none"}},
+        category=config.category,
+        passive=True,
+        kind="withdraw",
     )
 
 

@@ -30,7 +30,7 @@ from .adapters.persistence import JsonlDecisionLog, PrintDecisionLog, load_state
 from .core.clock import VirtualClock
 from .core.engine import NotificationEngine
 from .core.ports import RealClock
-from .settings import Settings, load_settings
+from .settings import Settings, load_settings, mqtt_tls_context
 
 logger = logging.getLogger("frigate_event_processor")
 
@@ -138,11 +138,12 @@ async def run(settings: Settings) -> None:
         while not stop.is_set():
             try:
                 async with aiomqtt.Client(m.host, m.port, username=m.username, password=m.password,
-                                          identifier=m.client_id) as client:
+                                          identifier=m.client_id,
+                                          tls_context=mqtt_tls_context(m)) as client:
                     await client.subscribe(f"{m.topic_prefix}/reviews")
                     await client.subscribe(f"{m.topic_prefix}/events")
                     health.connected = True
-                    logger.info("Connected to MQTT %s:%s", m.host, m.port)
+                    logger.info("Connected to MQTT %s:%s%s", m.host, m.port, " (TLS)" if m.tls else "")
                     async for message in client.messages:
                         health.last_message = time.time()
                         await dispatch(engine, m.topic_prefix, str(message.topic), message.payload)

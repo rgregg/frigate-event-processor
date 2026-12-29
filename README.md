@@ -127,21 +127,16 @@ the main subject (or `none`).
 | vehicle just passing on the street (cameras with `passby_check`) | retract (`suppressed_passby`), counted as `ai_passby` |
 | unsure, contradictory, unparsable, timeout, error | fail open: the alert stays |
 
-Retracting sends `clear_notification` as the message with the alert's tag
-(the companion app's clear command) through the same service. Ticker's own
+Retracting (`retract_mode: replace_then_clear`, the default) first sends a
+silent update on the alert's tag ("Person on West (withdrawn)", passive, no
+sound) and then `clear_notification` as the message with that tag (the
+companion app's clear command), both through the same service. On iOS the
+clear is a background push that the phone may delay or drop; the same-tag
+replacement is an ordinary push, so the false alert's text is replaced even
+when the clear never lands. `retract_mode: clear` sends only the clear. Ticker's own
 `ticker.clear_notification` only clears Ticker's own tags, so it cannot clear
 `frigate-<review>`. For a silent update (escalation, person thread, re-check)
 the AI runs first and a veto just skips it.
-
-A retraction takes back only that push. The tag can also carry a still-valid
-notification: the car alert that a person alert replaced, or a person-thread
-update from another camera. If the phone still shows the vetoed push, the
-last valid notification on the tag is put back silently, and the tag is only
-cleared when there is none. If a later push already replaced it, nothing is
-sent. The retraction also undoes the push's throttle count, notified objects
-and reviews, and the incident state, so street pass-bys and parked cars
-never fill the hourly throttle. A thread joiner whose alert was retracted
-before its own AI finished alerts on its own tag instead.
 
 - **Street pass-bys.** On cameras with `passby_check` (carport_side and
   carport_side_wide by default), the call also asks whether the vehicle is
@@ -271,6 +266,11 @@ the house's cameras):
 |---|---|---|
 | `location` | a short description per camera | where the camera looks; added to the AI prompt so places are named correctly |
 | `passby_check` | true for carport_side, carport_side_wide | ask the AI whether a vehicle is just passing on the street, and suppress pass-bys |
+| `skip_when` | none | `{entity_id: state}`: no push for this camera while any listed entity is in that state (e.g. an indoor camera while someone is home). Read at decision time like pause/silence; an unreadable entity does not skip |
+
+MQTT over TLS: set `mqtt.tls: true` (and the TLS port, usually 8883). The
+broker certificate is checked against the system CAs, or `mqtt.tls_ca_certs`,
+and must match `mqtt.host`, so connect by the certificate's hostname.
 
 ## Code layout
 

@@ -32,6 +32,11 @@ class CameraConfig:
     # Ask the AI whether a vehicle is entering/leaving the property or just
     # passing on the street, and suppress pass-bys (fails open).
     passby_check: bool = False
+    # Do not notify for this camera while any of these Home Assistant
+    # entities is in the given state, e.g. {"person.ryan": "home"} for an
+    # indoor camera. Read live at decision time like pause/silence; an
+    # unreadable entity does not skip (fails open).
+    skip_when: dict[str, str] | None = None
 
 
 DEFAULT_CAMERAS: dict[str, CameraConfig] = {
@@ -194,6 +199,9 @@ class ThrottleConfig:
     notice: bool = True
 
 
+RETRACT_MODES = ("replace_then_clear", "clear")
+
+
 @dataclass
 class EngineConfig:
     groups: dict[str, list[str]] = field(default_factory=lambda: dict(DEFAULT_GROUPS))
@@ -207,6 +215,12 @@ class EngineConfig:
     # Silent updates (snapshot, AI text, relabel, merges, person thread) per
     # incident; the first push does not count.
     max_updates_per_incident: int = 6
+    # How an alert that turned out wrong (AI veto, parked object) is taken
+    # back. replace_then_clear: a silent same-tag update marks it withdrawn,
+    # then clear_notification removes it. iOS treats the clear as a
+    # background push that it may delay or drop, so the replacement is what
+    # reliably stops the false text standing. clear: the clear alone.
+    retract_mode: str = "replace_then_clear"
     dedupe: DedupeConfig = field(default_factory=DedupeConfig)
     throttle: ThrottleConfig = field(default_factory=ThrottleConfig)
     ai_verify: AiVerifyConfig = field(default_factory=AiVerifyConfig)
@@ -301,7 +315,12 @@ class EngineConfig:
         if raw.get("cameras") is not None:
             cameras = dict(DEFAULT_CAMERAS)
             for name, values in raw["cameras"].items():
-                cameras[str(name)] = _dc_from(cameras.get(str(name), CameraConfig()), values or {})
+                cam = _dc_from(cameras.get(str(name), CameraConfig()), values or {})
+                if cam.skip_when is not None:
+                    if not isinstance(cam.skip_when, dict) or not cam.skip_when:
+                        raise ValueError(f"cameras.{name}.skip_when must map entity_id to state")
+                    cam = replace(cam, skip_when={str(k): str(v) for k, v in cam.skip_when.items()})
+                cameras[str(name)] = cam
             cfg.cameras = cameras
         if raw.get("vehicle_labels") is not None:
             cfg.vehicle_labels = tuple(normalize_label(x) for x in raw["vehicle_labels"])
@@ -310,11 +329,15 @@ class EngineConfig:
                      "person_alerts_after_vehicle", "person_thread_seconds",
                      "frigate_timeout_seconds",
                      "image_timeout_seconds",
-                     "image", "category", "frigate_public_url", "ha_public_url"):
+                     "image", "category", "frigate_public_url", "ha_public_url",
+                     "retract_mode"):
             if name in raw and raw[name] is not None:
                 current = getattr(cfg, name)
                 value = raw[name]
                 setattr(cfg, name, value if isinstance(current, bool) else type(current)(value))
+        if cfg.retract_mode not in RETRACT_MODES:
+            raise ValueError(f"retract_mode must be one of {', '.join(RETRACT_MODES)}, "
+                             f"got {cfg.retract_mode!r}")
         if raw.get("dedupe"):
             cfg.dedupe = _dc_from(DedupeConfig(), raw["dedupe"])
         if raw.get("throttle") is not None:

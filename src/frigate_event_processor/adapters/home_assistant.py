@@ -82,6 +82,15 @@ class HomeAssistantState:
         self._last_enabled = bool(state) and state.get("state") == "on"
         return self._last_enabled
 
+    async def entity_state(self, entity_id: str) -> str | None:
+        """State of any entity (for per-camera skip_when); None on error."""
+        try:
+            state = await self._state(entity_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Reading %s failed (%s); not skipping", entity_id, exc)
+            return None
+        return state.get("state") if state else None
+
     async def silenced_until(self, key: str) -> float:
         if not self.silence_entity:
             return 0.0

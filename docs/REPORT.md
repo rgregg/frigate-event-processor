@@ -149,17 +149,15 @@ the title and the object's `thumbnail.jpg` through HA's proxy
    A relabel retitles it there.
 
 An AI veto (label not there, relabel to a label that does not notify, street
-pass-by) retracts the alert. It sends `clear_notification` with the alert's
-tag through `ticker.notify`, the companion app's clear command. Ticker's own
+pass-by) retracts the alert. It first replaces the alert silently on its tag
+("... (withdrawn)"), then sends `clear_notification` with the tag through
+`ticker.notify`, the companion app's clear command. iOS delivers that clear
+as a background push it may delay or drop, so the replacement is what makes
+the retraction reliable (`retract_mode: clear` skips it). Ticker's own
 `ticker.clear_notification` service only knows Ticker's tags
 (`ticker_<category>` or a title hash), so it cannot clear `frigate-<review>`.
-The retraction undoes what the alert used up (notified objects and reviews,
-the throttle count, the incident's state as it was before the push), so a
-later re-check or a real departure can still alert. It takes back only its
-own push: if the tag still showed an earlier valid notification (the car
-alert a person alert replaced, a person-thread update from another camera),
-that one is put back silently instead of clearing the tag, and nothing is
-sent when a later push already replaced the vetoed one.
+The retraction undoes what the alert used up (notified objects, incident
+priority), so a later re-check or a real departure can still alert.
 
 Silent updates (higher label later, person thread, re-check after a
 retraction) stay verify-first: the AI runs before them and a veto skips the
@@ -304,7 +302,7 @@ detection-level labels stay silent. Enable one with e.g.
 
 ## Testing
 
-`pytest` runs 132 tests (11 replay the 2026-12-09 person walks; 8 cover retraction: restoring a replaced car alert or a thread update instead of clearing, the throttle, send failures). 26 are for AI verification: parsing, judging,
+`pytest` runs 123 tests (11 replay the 2026-12-09 person walks). 26 are for AI verification: parsing, judging,
 suppress, relabel to configured and unconfigured labels, fail-open paths,
 confirmed skips, bounded re-checks, and log-only and off modes. 24 are for the
 shadow-evaluation fixes: one alert per incident, the person-after-vehicle
