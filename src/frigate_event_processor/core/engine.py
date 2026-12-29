@@ -53,10 +53,13 @@ from .models import Review, ReviewMessage, TrackedObject, normalize_label
 from .notification import (AlertContent, Notification, build_alert,
                            build_throttle_notice, build_withdrawal, select_object,
                            title_case)
-from .ports import Clock, DecisionSink, Describer, Frigate, HomeState, Notifier
+from .ports import (Clock, DecisionSink, Describer, DescriberError, Frigate, HomeState,
+                    Notifier)
 from .prompts import build_prompt, clean_description
 
 logger = logging.getLogger(__name__)
+
+_NO_TEXT = object()  # sentinel: the LLM call produced no answer
 
 # Ended incidents are forgotten this long after their merge window closes.
 INCIDENT_RETENTION_SECONDS = 120.0
@@ -92,12 +95,14 @@ class Timing:
     # ok|timeout|error|empty|no_image|off|shadow|blocked|skipped|pending
     llm_outcome: str = "skipped"
     image_source: str | None = None  # snapshot | thumbnail
+    llm_attempts: int = 0
 
     def as_dict(self, since_review_start: float, since_trigger: float | None) -> dict[str, Any]:
         return {"wait": round(self.wait, 3),
                 "image": round(self.image, 3), "image_source": self.image_source,
                 "llm": round(self.llm, 3),
                 "llm_outcome": self.llm_outcome,
+                "llm_attempts": self.llm_attempts,
                 "since_trigger": round(since_trigger, 3) if since_trigger is not None else None,
                 "since_review_start": round(since_review_start, 3)}
 
@@ -1056,6 +1061,7 @@ class NotificationEngine:
         image = await self._fetch_image(obj, crop=not check_path, timing=timing)
         if not image:
             timing.llm_outcome = "no_image"
+            self._log_no_text(obj.id, "no_image", 0, timing.image)
             return None
         review = self._review_for(incident, obj)
         camera = obj.camera or review.camera
@@ -1068,30 +1074,68 @@ class NotificationEngine:
             prompt += verify_instructions(label, subject_for(label, rule.verify_subject),
                                           candidates, ask_path=check_path)
             schema = response_schema(candidates, ask_path=check_path)
-        self.stats["llm_calls"] += 1
         t1 = self.clock.now()
-        timeout = self.config.ai_timeout_seconds
-        try:
-            call = (self.describer.describe(prompt, [image], schema=schema) if schema
-                    else self.describer.describe(prompt, [image]))
-            text = await self._timed(call, timeout)
-        except asyncio.TimeoutError:
-            timing.llm = self.clock.now() - t1
-            timing.llm_outcome = "timeout"
-            self.stats["llm_timeouts"] = self.stats.get("llm_timeouts", 0) + 1
-            logger.warning("AI description for %s timed out after %.1fs; no AI text",
-                           obj.id, timeout)
-            return None
-        except Exception as exc:  # noqa: BLE001 - LLM/network
-            timing.llm = self.clock.now() - t1
-            timing.llm_outcome = "error"
-            logger.warning("AI description for %s failed: %s", obj.id, exc)
+        text = await self._call_llm(obj.id, prompt, image, schema, timing)
+        if text is _NO_TEXT:
             return None
         timing.llm = self.clock.now() - t1
         answer = parse_answer(text) if schema else AiAnswer(False, text)
         answer.description = clean_description(answer.description, self.llm_max_chars)
         timing.llm_outcome = "ok" if answer.description or answer.parsed else "empty"
+        if not answer.description:
+            kind = ("empty" if not text else "parse_error" if schema and not answer.parsed
+                    else "no_description")
+            self._log_no_text(obj.id, kind, timing.llm_attempts, timing.llm)
         return answer
+
+    def _log_no_text(self, object_id: str, kind: str, attempt: int, elapsed: float,
+                     detail: str = "") -> None:
+        """One WARNING per missing AI description: why, which attempt, how
+        long, which model. Never the prompt, image or key."""
+        model = getattr(self.describer, "model", None) or type(self.describer).__name__
+        logger.warning("AI description for %s missing: kind=%s attempt=%d elapsed=%.1fs "
+                       "model=%s%s", object_id, kind, attempt, elapsed, model,
+                       f" detail={detail}" if detail else "")
+
+    async def _call_llm(self, object_id: str, prompt: str, image: bytes,
+                        schema: dict[str, Any] | None, timing: Timing) -> Any:
+        """The model text, or ``_NO_TEXT``. A timeout or a transient error
+        (HTTP 429/5xx, network) is retried while time is left; the whole call
+        stays within ``ai_timeout_seconds``. A clean answer, even "no", is
+        never retried."""
+        cfg = self.config
+        t0 = self.clock.now()
+        deadline = t0 + cfg.ai_timeout_seconds
+        attempt = 0
+        while True:
+            attempt += 1
+            timing.llm_attempts = attempt
+            self.stats["llm_calls"] += 1
+            limit = min(cfg.ai_attempt_timeout_seconds, deadline - self.clock.now())
+            try:
+                call = (self.describer.describe(prompt, [image], schema=schema) if schema
+                        else self.describer.describe(prompt, [image]))
+                return await self._timed(call, limit)
+            except asyncio.TimeoutError:
+                kind, retryable, detail = "timeout", True, f"attempt_limit={limit:.1f}s"
+                self.stats["llm_timeouts"] = self.stats.get("llm_timeouts", 0) + 1
+            except DescriberError as exc:
+                kind, retryable, detail = exc.kind, exc.retryable, str(exc)[:200]
+            except Exception as exc:  # noqa: BLE001 - LLM/network
+                kind, retryable, detail = type(exc).__name__, False, str(exc)[:200]
+            elapsed = self.clock.now() - t0
+            left = deadline - self.clock.now()
+            if retryable and attempt <= cfg.ai_retries and left >= cfg.ai_min_retry_seconds:
+                self.stats["llm_retries"] = self.stats.get("llm_retries", 0) + 1
+                logger.info("AI call for %s failed (kind=%s attempt=%d elapsed=%.1fs); "
+                            "retrying with %.1fs left", object_id, kind, attempt, elapsed, left)
+                continue
+            timing.llm = elapsed
+            timing.llm_outcome = "timeout" if kind == "timeout" else "error"
+            if kind != "timeout":
+                self.stats["llm_errors"] = self.stats.get("llm_errors", 0) + 1
+            self._log_no_text(object_id, kind, attempt, elapsed, detail)
+            return _NO_TEXT
 
     def _review_for(self, incident: Incident, obj: TrackedObject | None) -> Review:
         if obj is not None:

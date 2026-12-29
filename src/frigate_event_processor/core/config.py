@@ -210,8 +210,15 @@ class EngineConfig:
     # within this many seconds after it ended) merge into it.
     merge_window_seconds: float = 30.0
     # An alert goes out as soon as it triggers; snapshot and AI text follow
-    # as silent updates. The AI call is abandoned after this long.
-    ai_timeout_seconds: float = 8.0
+    # as silent updates, so waiting longer for the AI never delays the alert.
+    # Total time for the AI text, all attempts included.
+    ai_timeout_seconds: float = 20.0
+    # One attempt is abandoned after this long (capped by what is left of
+    # ai_timeout_seconds). A timeout, HTTP 429/5xx or network error is tried
+    # again up to ai_retries times while at least ai_min_retry_seconds remain.
+    ai_attempt_timeout_seconds: float = 12.0
+    ai_retries: int = 1
+    ai_min_retry_seconds: float = 3.0
     # Silent updates (snapshot, AI text, relabel, merges, person thread) per
     # incident; the first push does not count.
     max_updates_per_incident: int = 6
@@ -325,6 +332,7 @@ class EngineConfig:
         if raw.get("vehicle_labels") is not None:
             cfg.vehicle_labels = tuple(normalize_label(x) for x in raw["vehicle_labels"])
         for name in ("merge_window_seconds", "ai_timeout_seconds", "max_updates_per_incident",
+                     "ai_attempt_timeout_seconds", "ai_retries", "ai_min_retry_seconds",
                      "first_image", "silence_minutes",
                      "person_alerts_after_vehicle", "person_thread_seconds",
                      "frigate_timeout_seconds",

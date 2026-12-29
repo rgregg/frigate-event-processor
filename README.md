@@ -82,7 +82,14 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
   HA proxy's thumbnail URL, which the phone loads itself. For the AI, the
   snapshot gets `frigate_timeout_seconds` (1 s); the thumbnail is fetched in
   parallel, and the first image available within `image_timeout_seconds`
-  (1.5 s) goes to the AI, which has `ai_timeout_seconds` (8 s).
+  (1.5 s) goes to the AI, which has `ai_timeout_seconds` (20 s in total). One
+  attempt gets `ai_attempt_timeout_seconds` (12 s); a timeout, HTTP 429/5xx or
+  network error is retried once (`ai_retries`) if at least
+  `ai_min_retry_seconds` (3 s) are left. A clean answer, even "no", is never
+  retried. The alert is already on the phone, so this only delays the silent
+  AI update. Every missing description is logged at WARNING with its kind
+  (`timeout`, `http_503`, `connection`, `parse_error`, `no_image`, ...), the
+  attempt, the elapsed time and the model.
   `timing.image_source` and the `image_thumbnail` counter show when the
   fallback happened.
 - **Parked after all.** If every object the alert was for turns out to be a
@@ -202,6 +209,11 @@ docker run --rm -e MQTT_PASSWORD=... -e HA_TOKEN=... -e OPENROUTER_KEY=... \
 See `docker-compose.example.yml` for a Komodo stack entry next to Frigate.
 The health endpoint is `GET :8080/` and returns 200 once MQTT is connected.
 
+The log goes to stdout and also to `/data/logs/frigate-event-processor.log`
+(`log_file`; rotates at 10 MB, 5 old files kept), so with `/data` on a volume
+it survives a redeploy that replaces the container. Set `log_file: null` to
+turn it off.
+
 ### Shadow mode (default)
 
 `shadow.enabled: true` sends nothing to `ticker.notify`. Every decision is
@@ -212,7 +224,7 @@ that follows has `reason: ai_text` (or `snapshot`, `relabel`). Each record
 carries `timing`, in seconds:
 - `wait`: settle time;
 - `image`: snapshot/thumbnail fetch, and `image_source`;
-- `llm`: model call;
+- `llm`: model call, all attempts; `llm_attempts`: how many;
 - `llm_outcome`: `ok`, `timeout`, `error`, `shadow`, `pending`, ...;
 - `since_trigger`: from the engine's decision to notify to this send
   (trigger-to-first-push on the alert, trigger-to-AI-text on the update);

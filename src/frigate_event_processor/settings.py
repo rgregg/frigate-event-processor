@@ -108,6 +108,11 @@ class Settings:
     decision_log: str | None = "/data/decisions.jsonl"
     health_port: int | None = 8080
     log_level: str = "INFO"
+    # The log also goes to this rotating file (stdout stays), so it survives
+    # the container being replaced: keep it on the /data volume. null: off.
+    log_file: str | None = "/data/logs/frigate-event-processor.log"
+    log_file_max_bytes: int = 10 * 1024 * 1024
+    log_file_backups: int = 5
 
 
 def _section(cls: type, raw: dict[str, Any] | None) -> Any:
@@ -128,7 +133,8 @@ def load_settings(path: str | Path) -> Settings:
 def settings_from_dict(raw: dict[str, Any]) -> Settings:
     raw = expand_env(raw)
     known = {"mqtt", "home_assistant", "frigate", "llm", "shadow", "engine",
-             "state_file", "decision_log", "health_port", "log_level"}
+             "state_file", "decision_log", "health_port", "log_level", "log_file",
+             "log_file_max_bytes", "log_file_backups"}
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"Unknown top-level setting(s): {sorted(unknown)}")
@@ -140,7 +146,10 @@ def settings_from_dict(raw: dict[str, Any]) -> Settings:
         shadow=_section(ShadowSettings, raw.get("shadow")),
         engine=EngineConfig.from_dict(raw.get("engine")),
     )
-    for name in ("state_file", "decision_log", "health_port", "log_level"):
+    for name in ("state_file", "decision_log", "health_port", "log_level", "log_file",
+                 "log_file_max_bytes", "log_file_backups"):
         if name in raw:
             setattr(settings, name, raw[name])
+    settings.log_file_max_bytes = int(settings.log_file_max_bytes)
+    settings.log_file_backups = int(settings.log_file_backups)
     return settings
