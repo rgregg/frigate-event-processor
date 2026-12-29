@@ -123,6 +123,8 @@ class Incident:
     subject: str | None = None
     # Title of the latest push: what the phone shows until it is replaced.
     pushed_title: str | None = None
+    # Withdrawal + clear still being sent; later pushes on the tag wait for it.
+    retracting: asyncio.Future | None = field(default=None, repr=False, compare=False)
     # Frigate label of the incident's alerting push, and whether a person
     # has alerted (only the first person after a vehicle alert alerts again).
     first_alert_label: str | None = None
@@ -758,8 +760,11 @@ class NotificationEngine:
                                   data={"tag": tag}, category=self.config.category,
                                   kind="clear"))
         # The state above is already undone, so both sends must finish even
-        # if a higher-priority label cancels this task meanwhile.
-        await asyncio.shield(self._send_all(notes))
+        # if a higher-priority label cancels this task meanwhile; that
+        # label's push waits for them (see _push), so the clear cannot
+        # remove it.
+        incident.retracting = asyncio.ensure_future(self._send_all(notes))
+        await asyncio.shield(incident.retracting)
 
     async def _send_all(self, notes: list[Notification]) -> None:
         for note in notes:
@@ -1143,6 +1148,8 @@ class NotificationEngine:
                     "update" if passive else "push", reason, note.tag,
                     timing_dict["since_trigger"], timing_dict["since_review_start"], timing.wait,
                     timing.image, timing.image_source, timing.llm, timing.llm_outcome)
+        if incident.retracting is not None and not incident.retracting.done():
+            await asyncio.shield(incident.retracting)
         await self._send(note)
 
     async def _send(self, note: Notification) -> None:

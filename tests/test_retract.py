@@ -167,3 +167,41 @@ def test_withdrawal_payload_through_ticker_and_plain_notify():
     assert ppath == "/api/services/notify/mobile_app_phone"
     assert not {"category", "critical", "actions"} & set(plain)
     assert plain["data"] == ticker["data"]
+
+
+def test_escalation_during_a_retraction_pushes_after_the_clear():
+    """A person joining while the parked car's withdrawal is still being sent
+    cancels the car's task; the person's alert must wait for the clear so
+    the clear (same tag) cannot remove it."""
+    async def scenario():
+        h = Harness()
+        h.home.silenced = {}
+        sent = h.notifier.sent
+        orig = h.notifier.send
+        in_flight = []
+
+        async def slow_send(note):
+            if note.kind == "withdraw":
+                in_flight.append(note)
+                await h.clock.sleep(5)
+            await orig(note)
+        h.notifier.send = slow_send
+        await h.obj(event("c1", "carport", "car", start=T0, box=PARKED, kind="new"))
+        car = review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"])
+        await h.review("new", car)
+        await h.obj(event("c1", "carport", "car", start=T0, box=[502, 301, 899, 601],
+                          stationary=True))
+        for _ in range(40):
+            if in_flight:
+                break
+            await h.clock.advance(0.25)
+        assert in_flight and [n.kind for n in sent] == ["alert"]
+        await h.obj(event("p1", "carport", "person", start=h.now, box=PERSON_BOX))
+        both = review_data("r1", "carport", start=T0, detections=["c1", "p1"],
+                           objects=["car", "person"])
+        await h.review("update", both, car)
+        await h.finish()
+        kinds = [n.kind for n in sent]
+        assert kinds[:4] == ["alert", "withdraw", "clear", "alert"], kinds
+        assert sent[3].title == "Person on Carport"
+    run(scenario())
