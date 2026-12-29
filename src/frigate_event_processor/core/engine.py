@@ -617,6 +617,7 @@ class NotificationEngine:
                                 decision: Decision, chosen: TrackedObject | None,
                                 verify: str, check_path: bool, start: float) -> None:
         # ---- 1. alert now, with what is ready
+        await self._retraction_sent(incident)
         self._commit(incident, label, label, rule, True, decision, label_objects, chosen, None)
         incident.description = None
         await self._push(incident, label, chosen, None, passive=False, reason="alert",
@@ -717,6 +718,7 @@ class NotificationEngine:
             incident.last_suppression = late
             self._record(incident, label, "suppress", late, objects=objects, ai=ai)
             return
+        await self._retraction_sent(incident)
         thread = self._commit(incident, label, push_label, push_rule, alerting, decision,
                               label_objects, chosen, ai)
         reason = "alert" if alerting else ("person_thread" if thread is not None else "escalated")
@@ -1148,9 +1150,16 @@ class NotificationEngine:
                     "update" if passive else "push", reason, note.tag,
                     timing_dict["since_trigger"], timing_dict["since_review_start"], timing.wait,
                     timing.image, timing.image_source, timing.llm, timing.llm_outcome)
+        await self._retraction_sent(incident)
+        await self._send(note)
+
+    @staticmethod
+    async def _retraction_sent(incident: Incident) -> None:
+        """Wait for a retraction still being sent on this incident's tag, so
+        its clear cannot remove the push that follows. Called before a push
+        books anything, so a cancellation while waiting leaves no trace."""
         if incident.retracting is not None and not incident.retracting.done():
             await asyncio.shield(incident.retracting)
-        await self._send(note)
 
     async def _send(self, note: Notification) -> None:
         try:

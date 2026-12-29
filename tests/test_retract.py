@@ -205,3 +205,45 @@ def test_escalation_during_a_retraction_pushes_after_the_clear():
         assert kinds[:4] == ["alert", "withdraw", "clear", "alert"], kinds
         assert sent[3].title == "Person on Carport"
     run(scenario())
+
+
+def test_two_escalations_during_a_retraction_still_buzz_for_the_person():
+    """A package escalation waiting on the retraction is itself cancelled by
+    a person; it must not have booked the alert, so the person still buzzes."""
+    async def scenario():
+        h = Harness()
+        h.home.silenced = {}
+        sent = h.notifier.sent
+        orig = h.notifier.send
+        in_flight = []
+
+        async def slow_send(note):
+            if note.kind == "withdraw":
+                in_flight.append(note)
+                await h.clock.sleep(5)
+            await orig(note)
+        h.notifier.send = slow_send
+        await h.obj(event("c1", "carport", "car", start=T0, box=PARKED, kind="new"))
+        car = review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"])
+        await h.review("new", car)
+        await h.obj(event("c1", "carport", "car", start=T0, box=[502, 301, 899, 601],
+                          stationary=True))
+        for _ in range(40):
+            if in_flight:
+                break
+            await h.clock.advance(0.25)
+        assert in_flight
+        await h.obj(event("k1", "carport", "package", start=h.now, box=[10, 10, 50, 50]))
+        pkg = review_data("r1", "carport", start=T0, detections=["c1", "k1"],
+                          objects=["car", "package"])
+        await h.review("update", pkg, car)
+        await h.obj(event("p1", "carport", "person", start=h.now, box=PERSON_BOX))
+        both = review_data("r1", "carport", start=T0, detections=["c1", "k1", "p1"],
+                           objects=["car", "package", "person"])
+        await h.review("update", both, pkg)
+        await h.finish()
+        kinds = [n.kind for n in sent]
+        assert kinds[:3] == ["alert", "withdraw", "clear"], kinds
+        assert any(n.kind == "alert" and n.title == "Person on Carport" for n in sent[3:]), \
+            [(n.kind, n.title) for n in sent]
+    run(scenario())
