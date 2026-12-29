@@ -127,8 +127,13 @@ the main subject (or `none`).
 | vehicle just passing on the street (cameras with `passby_check`) | retract (`suppressed_passby`), counted as `ai_passby` |
 | unsure, contradictory, unparsable, timeout, error | fail open: the alert stays |
 
-Retracting sends `clear_notification` as the message with the alert's tag
-(the companion app's clear command) through the same service. Ticker's own
+Retracting (`retract_mode: replace_then_clear`, the default) first sends a
+silent update on the alert's tag ("Person on West (withdrawn)", passive, no
+sound) and then `clear_notification` as the message with that tag (the
+companion app's clear command), both through the same service. On iOS the
+clear is a background push that the phone may delay or drop; the same-tag
+replacement is an ordinary push, so the false alert's text is replaced even
+when the clear never lands. `retract_mode: clear` sends only the clear. Ticker's own
 `ticker.clear_notification` only clears Ticker's own tags, so it cannot clear
 `frigate-<review>`. For a silent update (escalation, person thread, re-check)
 the AI runs first and a veto just skips it.

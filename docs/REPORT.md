@@ -149,8 +149,11 @@ the title and the object's `thumbnail.jpg` through HA's proxy
    A relabel retitles it there.
 
 An AI veto (label not there, relabel to a label that does not notify, street
-pass-by) retracts the alert. It sends `clear_notification` with the alert's
-tag through `ticker.notify`, the companion app's clear command. Ticker's own
+pass-by) retracts the alert. It first replaces the alert silently on its tag
+("... (withdrawn)"), then sends `clear_notification` with the tag through
+`ticker.notify`, the companion app's clear command. iOS delivers that clear
+as a background push it may delay or drop, so the replacement is what makes
+the retraction reliable (`retract_mode: clear` skips it). Ticker's own
 `ticker.clear_notification` service only knows Ticker's tags
 (`ticker_<category>` or a title hash), so it cannot clear `frigate-<review>`.
 The retraction undoes what the alert used up (notified objects, incident

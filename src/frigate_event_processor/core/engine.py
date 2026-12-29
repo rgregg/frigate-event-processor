@@ -19,8 +19,8 @@ it, while more cars do not:
   ready (Frigate's label, the thumbnail). Silent updates on the same tag
   follow: the snapshot after the label's ``settle_seconds`` (person 0,
   others 2 s), then the AI text (image: the snapshot, the thumbnail if
-  Frigate is slow). If the AI vetoes the alert it is retracted
-  (``clear_notification`` on the tag);
+  Frigate is slow). If the AI vetoes the alert it is retracted: a silent
+  "withdrawn" update on the tag, then ``clear_notification`` on it;
 * a higher-priority label later in the incident updates the same
   notification silently (passive, same tag, new AI text). Only the first
   person joining an incident that alerted for a vehicle alerts again;
@@ -51,7 +51,8 @@ from .dedupe import DedupeRegistry, Verdict
 from .limits import Debounce, Throttle
 from .models import Review, ReviewMessage, TrackedObject, normalize_label
 from .notification import (AlertContent, Notification, build_alert,
-                           build_throttle_notice, select_object, title_case)
+                           build_throttle_notice, build_withdrawal, select_object,
+                           title_case)
 from .ports import Clock, DecisionSink, Describer, Frigate, HomeState, Notifier
 from .prompts import build_prompt, clean_description
 
@@ -120,6 +121,8 @@ class Incident:
     folds: int = 0
     # Title subject of the latest push ("Person", "USPS van", "Rivian R1S").
     subject: str | None = None
+    # Title of the latest push: what the phone shows until it is replaced.
+    pushed_title: str | None = None
     # Frigate label of the incident's alerting push, and whether a person
     # has alerted (only the first person after a vehicle alert alerts again).
     first_alert_label: str | None = None
@@ -521,7 +524,7 @@ class NotificationEngine:
         * An alerting push goes out at once with what is ready (title from
           Frigate's label, the object's thumbnail). Settle, snapshot and AI
           then follow as passive updates on the same tag; an AI veto
-          retracts it (clear_notification on the tag).
+          retracts it (silent "withdrawn" update, then clear_notification).
         * A push that would only update an existing notification silently
           (escalation, person thread, re-check after a retraction) runs the
           AI first and is skipped if the AI vetoes it: no buzz is at stake.
@@ -744,6 +747,11 @@ class NotificationEngine:
         incident.person_pushed = False
         incident.person_origin = None
         incident.subject = incident.description = None
+        title, incident.pushed_title = incident.pushed_title, None
+        if self.config.retract_mode == "replace_then_clear":
+            await self._send(build_withdrawal(
+                self.config, tag=tag, title=title, review_id=incident.tag_review_id or "",
+                reason="ai" if ai is not None else (reason or "retract")))
         await self._send(Notification(title="", message="clear_notification",
                                       data={"tag": tag}, category=self.config.category,
                                       kind="clear"))
@@ -1107,6 +1115,7 @@ class NotificationEngine:
         note = build_alert(self.config, self._content(incident, label, obj, image),
                            now=self.clock.now(), description=description, passive=passive)
         incident.image_object_id = obj.id if obj else None
+        incident.pushed_title = note.title
         incident.pushed_reviews.update(incident.reviews)
         self.stats["updates" if passive else "pushes"] += 1
         if passive:
