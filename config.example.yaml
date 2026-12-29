@@ -109,6 +109,9 @@ engine:
   # for it). Snapshot + AI text follow as one silent update on the same tag.
   first_image: thumbnail.jpg
   max_updates_per_incident: 6    # silent updates per incident (AI text, escalations, folds)
+  # replace_then_clear: a silent "(withdrawn)" update on the tag, then
+  # clear_notification (iOS may drop the clear). clear: the clear alone.
+  retract_mode: replace_then_clear
   # Frigate API calls for the AI image and object lookup. If the snapshot
   # takes longer, the thumbnail (fetched in parallel) is used.
   frigate_timeout_seconds: 1.0

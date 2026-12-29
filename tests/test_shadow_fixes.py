@@ -263,8 +263,9 @@ def test_car_passing_on_the_street_is_suppressed_on_carport_side():
                                           objects=["car"]))
         await h.finish()
         # Buzzed at once, then cleared when the AI saw it drive past.
-        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear"]
         assert h.notifier.clears == ["frigate-r1"]
+        assert h.notifier.sent[1].message == "Withdrawn: it was only passing by."
         sup = [d for d in h.sink.items if d["action"] == "retract"][0]
         assert sup["reason"] == "suppressed_passby"
         assert sup["ai"]["vehicle_path"] == "passing" and sup["ai"]["object"] == "c1"

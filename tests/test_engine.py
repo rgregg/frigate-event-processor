@@ -166,7 +166,7 @@ def test_car_that_appears_already_parked_is_retracted_after_the_settle():
         await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"]))
         await h.obj(event("c1", "carport", "car", start=T0, box=[502, 301, 899, 601], stationary=True))
         await h.finish()
-        assert [n.kind for n in h.notifier.sent] == ["alert", "clear"]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear"]
         assert h.notifier.clears == ["frigate-r1"]
         assert h.sink.actions() == [("push", "alert"), ("retract", "stationary")]
         assert h.llm.calls == []
@@ -202,7 +202,7 @@ def test_person_added_to_suppressed_car_review_escalates():
         assert person.title == "Person on Carport"
         assert "/notifications/p1/" in person.data["image"]
         await h.finish()
-        assert [n.kind for n in h.notifier.sent] == ["alert", "clear", "alert", "update"]
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear", "alert", "update"]
     run(scenario())
 
 
