@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import logging.handlers
 import os
 import signal
 import sys
@@ -33,6 +34,7 @@ from .core.ports import RealClock
 from .settings import Settings, load_settings, mqtt_tls_context
 
 logger = logging.getLogger("frigate_event_processor")
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 STATE_SAVE_SECONDS = 30.0
 
@@ -210,8 +212,7 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = load_settings(args.config)
     logging.basicConfig(level=getattr(logging, str(settings.log_level).upper(), logging.INFO),
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-                        stream=sys.stderr)
+                        format=LOG_FORMAT, stream=sys.stderr)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     if args.check:
         print(f"Config OK: {len(settings.engine.groups)} groups, "
@@ -221,8 +222,31 @@ def main(argv: list[str] | None = None) -> int:
         engine = asyncio.run(replay(settings, args.replay))
         print(json.dumps({"stats": engine.stats}), file=sys.stderr)
         return 0
+    add_log_file(settings)
     asyncio.run(run(settings))
     return 0
+
+
+def add_log_file(settings: Settings) -> logging.Handler | None:
+    """Also log to a rotating file (same format as stderr) so the log
+    survives a redeploy that replaces the container. A file that cannot be
+    opened only costs a warning: stderr logging carries on."""
+    if not settings.log_file:
+        return None
+    path = settings.log_file
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=settings.log_file_max_bytes,
+            backupCount=settings.log_file_backups, encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Not logging to %s: %s", path, exc)
+        return None
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    logging.getLogger().addHandler(handler)
+    logger.info("Logging to %s (rotates at %d bytes, %d kept)", path,
+                settings.log_file_max_bytes, settings.log_file_backups)
+    return handler
 
 
 if __name__ == "__main__":

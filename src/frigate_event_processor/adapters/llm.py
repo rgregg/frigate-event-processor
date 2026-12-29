@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from ..core.ports import DescriberError
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,10 +45,21 @@ class OpenAICompatibleDescriber:
 
     async def describe(self, prompt: str, images: list[bytes],
                        schema: dict[str, Any] | None = None) -> str | None:
-        resp = await self._client.post("/chat/completions",
-                                       json=self.build_request(prompt, images, schema))
-        resp.raise_for_status()
-        data = resp.json()
+        try:
+            resp = await self._client.post("/chat/completions",
+                                           json=self.build_request(prompt, images, schema))
+        except httpx.TransportError as exc:  # connect/read errors, client timeouts
+            raise DescriberError("connection", retryable=True,
+                                 detail=type(exc).__name__) from exc
+        if resp.status_code >= 400:
+            status = resp.status_code
+            raise DescriberError(f"http_{status}", retryable=status == 429 or status >= 500,
+                                 detail=_error_text(resp),
+                                 retry_after=_retry_after(resp))
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise DescriberError("bad_json", retryable=False) from exc
         choices = data.get("choices") or []
         if not choices:
             logger.warning("LLM returned no choices: %s", str(data)[:300])
@@ -59,3 +72,23 @@ class OpenAICompatibleDescriber:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+
+def _error_text(resp: httpx.Response) -> str:
+    """The provider's error message, short (never the request, which holds
+    the image and is sent with the key)."""
+    try:
+        err = resp.json().get("error")
+        text = err.get("message") if isinstance(err, dict) else err
+    except (ValueError, AttributeError):
+        text = resp.text
+    return str(text or "")[:200]
+
+
+def _retry_after(resp: httpx.Response) -> float | None:
+    """Retry-After in seconds (the HTTP-date form is not used by providers)."""
+    try:
+        value = float(resp.headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    return value if value >= 0 else None

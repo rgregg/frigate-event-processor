@@ -634,7 +634,7 @@ def test_timing_and_settle_defaults():
     for label in ["car", "package", "amazon", "ups", "usps", "fedex", "dhl", "bicycle", "deer"]:
         assert cfg.rule(label).settle_seconds == 2.0, label
     assert cfg.rule("person").settle_seconds == 0
-    assert cfg.ai_timeout_seconds == 8.0 and cfg.first_image == "thumbnail.jpg"
+    assert cfg.ai_timeout_seconds == 20.0 and cfg.first_image == "thumbnail.jpg"
     assert cfg.merge_window_seconds == 30.0 and cfg.max_updates_per_incident == 6
     custom = settings_from_dict({"engine": {"ai_timeout_seconds": 4,
                                             "labels": {"car": {"settle_seconds": 1}}}}).engine
@@ -689,7 +689,9 @@ def test_ai_timeout_leaves_the_alert_with_the_snapshot_and_no_text():
         rec = ai_record(h)
         assert rec["reason"] == "snapshot"
         t = rec["timing"]
-        assert t["llm_outcome"] == "timeout" and t["llm"] == 8.0 and t["since_trigger"] == 10.0
+        # 12 s attempt, then a retry with the 8 s left of the 20 s total.
+        assert t["llm_outcome"] == "timeout" and t["llm"] == 20.0 and t["since_trigger"] == 22.0
+        assert t["llm_attempts"] == 2 and len(h.llm.calls) == 2
     run(scenario())
 
 

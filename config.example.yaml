@@ -54,6 +54,11 @@ shadow:
 
 state_file: /data/state.json        # dedupe memory + throttle counts survive restarts
 decision_log: /data/decisions.jsonl # one JSON line per push / update / suppress
+# Log also written here (stderr/container log stays); on the /data volume it survives a
+# redeploy. Rotates at log_file_max_bytes, keeping log_file_backups old files.
+log_file: /data/logs/frigate-event-processor.log
+log_file_max_bytes: 10485760
+log_file_backups: 5
 health_port: 8080
 log_level: INFO
 
@@ -116,7 +121,12 @@ engine:
   # takes longer, the thumbnail (fetched in parallel) is used.
   frigate_timeout_seconds: 1.0
   image_timeout_seconds: 1.5     # longest wait for any image; without one, no AI text
-  ai_timeout_seconds: 8          # AI call; on timeout the alert keeps the snapshot, no text
+  # AI text arrives as a silent update after the alert, so these never delay
+  # the alert itself. On timeout/429/5xx/network error the call is retried.
+  ai_timeout_seconds: 20         # total for the AI text; then the alert keeps the snapshot, no text
+  ai_attempt_timeout_seconds: 12 # one attempt
+  ai_retries: 1
+  ai_min_retry_seconds: 3        # no retry with less than this left of the total
 
   dedupe:
     match_iou: 0.5               # new object starting in a parked spot = same object

@@ -59,6 +59,19 @@ class Frigate(Protocol):
     async def get_thumbnail(self, event_id: str) -> bytes | None: ...
 
 
+class DescriberError(Exception):
+    """A failed LLM call. ``kind`` names it for the log ("http_503",
+    "connection", ...); ``retryable`` marks a transient failure (HTTP 429 or
+    5xx, network) worth one more try. Never carries the key or the image."""
+
+    def __init__(self, kind: str, *, retryable: bool, detail: str = "",
+                 retry_after: float | None = None) -> None:
+        super().__init__(f"{kind}: {detail}" if detail else kind)
+        self.kind = kind
+        self.retryable = retryable
+        self.retry_after = retry_after  # seconds, from a 429/503 Retry-After
+
+
 class Describer(Protocol):
     async def describe(self, prompt: str, images: list[bytes],
                        schema: dict[str, Any] | None = None) -> str | None:
