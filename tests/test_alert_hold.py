@@ -431,3 +431,27 @@ def test_escalation_between_hold_expiry_and_the_alert_keeps_the_car():
         assert len(buzzes) == 1 and buzzes[0].title == "Car on Carport", h.sink.actions()
         assert buzzes[0].message == "A red car pulls in."
     run(scenario())
+
+
+def test_resumed_car_cancelled_again_before_its_hold_still_alerts():
+    async def scenario():
+        h = held()
+        h.llm.delay = 1.0
+        h.llm.text = verdict("yes", "car", "A red car pulls in.")
+        h.config.labels["person"] = dataclasses.replace(h.config.labels["person"],
+                                                        debounce_seconds=60)
+        h.engine.debounce.record("carport", "person", T0)
+        await car_then_person(h)
+        # Straight after the car resumes, a new person id re-triggers the
+        # (still debounced) person, which cancels the car once more.
+        await h.obj(event("p2", "carport", "person", start=h.now, box=PARKED))
+        r2 = review_data("r1", "carport", start=T0, detections=["c1", "p1"],
+                         objects=["car", "person"])
+        r3 = review_data("r1", "carport", start=T0, detections=["c1", "p1", "p2"],
+                         objects=["car", "person"])
+        await h.review("update", r3, r2)
+        await h.finish()
+        assert h.sink.actions().count(("suppress", "debounce")) >= 2, h.sink.actions()
+        buzzes = h.notifier.buzzes
+        assert len(buzzes) == 1 and buzzes[0].title == "Car on Carport", h.sink.actions()
+    run(scenario())

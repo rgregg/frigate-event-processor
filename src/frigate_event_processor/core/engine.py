@@ -613,6 +613,10 @@ class NotificationEngine:
         except Exception:  # noqa: BLE001 - one bad event must not kill the engine
             logger.exception("Processing incident %s failed", incident.id)
         finally:
+            if incident.task is asyncio.current_task():
+                # Ended without sending (a superseded task must not clear the
+                # mark of the flow that replaced it).
+                incident.holding = None
             if not cancelled:
                 self._resume_fallback(incident)
             # Reviews that joined after this flow's send get folded in.
@@ -700,6 +704,9 @@ class NotificationEngine:
         logger.info("Incident %s: nothing sent for the escalation; trying %s", incident.id,
                     fallback)
         incident.task_priority = self.config.rule(fallback).priority
+        # Held from the start: cancelled again before its own hold begins,
+        # it still leaves a fallback.
+        incident.holding = fallback
         incident.task = self._spawn(self._process(incident, fallback, fresh=True))
 
     async def _push_then_enrich(self, incident: Incident, label: str, rule: LabelRule,
@@ -767,7 +774,7 @@ class NotificationEngine:
                              image=self.config.first_image)
             result = await enrich
         finally:
-            if incident.holding == label:
+            if incident.task is asyncio.current_task():
                 incident.holding = None
             await _cancel_and_wait(enrich)
 
