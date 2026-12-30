@@ -232,6 +232,8 @@ def test_person_escalating_a_held_car_sends_only_the_person_alert():
         await h.finish()
         buzzes = h.notifier.buzzes
         assert len(buzzes) == 1 and buzzes[0].title.startswith("Person")
+        # The cancelled car flow stopped: it never reached its own AI call.
+        assert len(h.llm.calls) == 1 and "reported: person" in h.llm.calls[0][0]
     run(scenario())
 
 
@@ -273,8 +275,65 @@ def test_alerts_stop_waiting_while_the_ai_keeps_failing():
             await h.wait(400)
         alerts = [d["timing"]["since_trigger"] for d in h.sink.items
                   if d["action"] == "push" and d["reason"] == "alert"]
-        # Two held alerts time out at 5 s; then alerts go out at once, and a
+        # The first held alert runs out at 5 s (expired hold + the call's
+        # final timeout = 2 failures); then alerts go out at once, and a
         # successful call resets the count.
-        assert alerts == [5.0, 5.0, 0.0, 0.0]
+        assert alerts == [5.0, 0.0, 0.0, 0.0]
         assert h.engine.ai_failures_in_a_row == 0
+    run(scenario())
+
+
+def test_unparsable_answers_trip_the_breaker_too():
+    async def scenario():
+        h = held()
+        h.llm.text = "not json at all"
+        for i in range(3):
+            start = h.now
+            await h.obj(event(f"p{i}", "porch", "person", start=start,
+                              box=[100.0 + 300 * i, 100.0, 200.0 + 300 * i, 400.0]))
+            await h.review("new", review_data(f"r{i}", "porch", start=start,
+                                              detections=[f"p{i}"], objects=["person"]))
+            await h.review("end", review_data(f"r{i}", "porch", start=start, end=start + 1,
+                                              detections=[f"p{i}"], objects=["person"]))
+            await h.wait(400)
+        assert h.engine.ai_failures_in_a_row == 3
+        assert h.engine.stats["alerts_held"] == 2  # the third alert no longer waits
+    run(scenario())
+
+
+def test_pause_during_an_expired_hold_sends_nothing():
+    async def scenario():
+        h = held()
+        h.llm.delay = 10.0
+        h.llm.text = verdict("yes", "person", "A person.")
+        await person(h)
+        await h.wait(2.0)
+        h.home.enabled = False
+        await h.finish()
+        assert h.notifier.sent == []
+    run(scenario())
+
+
+def test_held_car_alerts_after_all_when_the_person_that_cancelled_it_is_vetoed():
+    async def scenario():
+        h = held()
+        h.llm.delay = 1.0
+        # 1st call: the person check (car's own call was cancelled before it
+        # started: the car was still settling); 2nd: the car, approved.
+        h.llm.responses = [verdict("no", "none", "Only a shadow."),
+                           verdict("yes", "car", "A red car pulls in.")]
+        await h.obj(event("c1", "carport", "car", start=T0, box=CAR_BOX))
+        r1 = review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"])
+        await h.review("new", r1)
+        await h.wait(1.0)
+        await h.obj(event("p1", "carport", "person", start=h.now, box=PERSON_BOX))
+        r2 = review_data("r1", "carport", start=T0, detections=["c1", "p1"],
+                         objects=["car", "person"])
+        await h.review("update", r2, r1)
+        await h.finish()
+        buzzes = h.notifier.buzzes
+        assert len(buzzes) == 1 and buzzes[0].title == "Car on Carport"
+        assert buzzes[0].message == "A red car pulls in."
+        assert ("suppress", "suppressed_by_ai") in h.sink.actions()
+        assert len(h.llm.calls) == 2  # the person check, then the car's own
     run(scenario())
