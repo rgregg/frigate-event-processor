@@ -172,7 +172,7 @@ class Sink:
 
 class Harness:
     def __init__(self, config: EngineConfig | None = None, *, delivers: bool = True,
-                 wants_ai: bool | None = None) -> None:
+                 wants_ai: bool | None = None, hold: float | None = 0) -> None:
         self.clock = VirtualClock(T0)
         self.home = FakeHome()
         self.notifier = FakeNotifier(delivers, wants_ai)
@@ -181,8 +181,13 @@ class Harness:
         self.llm = FakeDescriber()
         self.llm.clock = self.clock
         self.sink = Sink()
+        # Most tests pin the push-first flow (alert_budget_seconds: 0); the
+        # hold for the AI is covered in test_alert_hold.py.
+        # hold=None keeps the config's alert_budget_seconds.
         self.config = config or EngineConfig(frigate_public_url="https://frigate.dibbleapps.com",
                                              ha_public_url="https://ha.dibbleapps.com")
+        if hold is not None:
+            self.config.alert_budget_seconds = hold
         self.engine = NotificationEngine(self.config, clock=self.clock, home=self.home,
                                          notifier=self.notifier, frigate=self.frigate,
                                          describer=self.llm, decisions=self.sink)
