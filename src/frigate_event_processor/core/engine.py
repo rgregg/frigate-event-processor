@@ -561,7 +561,7 @@ class NotificationEngine:
             finally:
                 await _cancel_and_wait(waiter, sleeper)
 
-    async def _process(self, incident: Incident, label: str) -> None:
+    async def _process(self, incident: Incident, label: str, fresh: bool = False) -> None:
         """Alerting push first, enrichment after; silent updates verify first.
 
         * An alerting push waits up to ``alert_budget_seconds`` for the AI
@@ -571,11 +571,15 @@ class NotificationEngine:
         * A push that would only update an existing notification silently
           (escalation, person thread, re-check after a retraction) runs the
           AI first and is skipped if the AI vetoes it: no buzz is at stake.
+
+        ``fresh``: a held label resumed after the escalation that cancelled
+        it sent nothing; the other label's veto does not make it a re-check.
         """
         rule = self.config.rule(label)
         start = self.clock.now()  # the trigger: the engine decided to notify
-        recheck = incident.last_suppression in AI_SUPPRESSIONS
+        recheck = not fresh and incident.last_suppression in AI_SUPPRESSIONS
         settled: float | None = None
+        cancelled = False
         try:
             if not (self._alerting(incident, label) and not recheck) and rule.settle_seconds > 0:
                 # No buzz at stake: settle before gating, as before push-first,
@@ -604,10 +608,13 @@ class NotificationEngine:
                                              decision, chosen, verify, check_path, start, alerting,
                                              settled)
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except Exception:  # noqa: BLE001 - one bad event must not kill the engine
             logger.exception("Processing incident %s failed", incident.id)
         finally:
+            if not cancelled:
+                self._resume_fallback(incident)
             # Reviews that joined after this flow's send get folded in.
             asyncio.get_running_loop().call_soon(self._maybe_fold, incident)
 
@@ -617,6 +624,7 @@ class NotificationEngine:
         """Bookkeeping for a push that is about to go out; returns the person
         thread it joins, if any."""
         incident.last_suppression = None
+        incident.holding = incident.fallback_label = None  # an alert is going out
         now = self.clock.now()
         self.debounce.record(incident.key, push_label, now)
         if alerting and push_rule.throttle:
@@ -681,16 +689,18 @@ class NotificationEngine:
                                       verify=verify, check_path=check_path)
         return _Enriched(timing, objects, label_objects, chosen, answer)
 
-    def _after_held(self, incident: Incident, pushed: bool) -> None:
-        """A held alert was decided. If nothing was sent and a lower label's
-        held alert was cancelled for this one, that label gets its turn."""
+    def _resume_fallback(self, incident: Incident) -> None:
+        """A flow ended (not cancelled). If a lower label's held alert was
+        cancelled for it and still nothing was sent (gated, vetoed, paused,
+        failed), that label gets its turn as a fresh first alert."""
         fallback, incident.fallback_label = incident.fallback_label, None
-        if pushed or fallback is None or incident.notified_priority is not None:
+        if (fallback is None or incident.notified_priority is not None
+                or incident.task is not asyncio.current_task()):
             return
-        logger.info("Incident %s: %s vetoed before any push; trying %s", incident.id,
-                    incident.notified_label or "escalation", fallback)
+        logger.info("Incident %s: nothing sent for the escalation; trying %s", incident.id,
+                    fallback)
         incident.task_priority = self.config.rule(fallback).priority
-        incident.task = self._spawn(self._process(incident, fallback))
+        incident.task = self._spawn(self._process(incident, fallback, fresh=True))
 
     async def _push_then_enrich(self, incident: Incident, label: str, rule: LabelRule,
                                 objects: list[TrackedObject], label_objects: list[TrackedObject],
@@ -712,12 +722,11 @@ class NotificationEngine:
             check_path, start))
         try:
             if held:
+                # Stays set until the alert is committed (or this flow ends):
+                # an escalation cancelling it until then leaves a fallback.
                 incident.holding = label
-                try:
-                    await self._wait_any([enrich], start + self.config.alert_budget_seconds
-                                         - self.clock.now())
-                finally:
-                    incident.holding = None
+                await self._wait_any([enrich], start + self.config.alert_budget_seconds
+                                     - self.clock.now())
             if held and enrich.done():
                 # ---- the AI answered within the budget: one push, or none
                 result = enrich.result()
@@ -729,13 +738,11 @@ class NotificationEngine:
                                  objects=result.objects,
                                  timing=result.timing.as_dict(self._since_review_start(incident),
                                                               self.clock.now() - start))
-                    pushed = False
                 else:
-                    pushed = await self._push_verified(
+                    await self._push_verified(
                         incident, label, rule, result.objects, result.label_objects, decision,
                         result.chosen, verify, check_path, start, True, result.timing,
                         result.answer)
-                self._after_held(incident, pushed)
                 return
             if held:
                 self.stats["alerts_hold_expired"] = self.stats.get("alerts_hold_expired", 0) + 1
@@ -749,10 +756,8 @@ class NotificationEngine:
                 if late:  # paused/silenced during the hold
                     incident.last_suppression = late
                     self._record(incident, label, "suppress", late, objects=objects)
-                    self._after_held(incident, False)
                     return
             # ---- 1. alert now, with what is ready
-            incident.fallback_label = None
             await self._retraction_sent(incident)
             self._commit(incident, label, label, rule, True, decision, label_objects, chosen,
                          None)
@@ -762,6 +767,8 @@ class NotificationEngine:
                              image=self.config.first_image)
             result = await enrich
         finally:
+            if incident.holding == label:
+                incident.holding = None
             await _cancel_and_wait(enrich)
 
         # ---- 2. the settled snapshot and the AI text/verdict arrive late:
@@ -823,9 +830,9 @@ class NotificationEngine:
                              objects: list[TrackedObject], label_objects: list[TrackedObject],
                              decision: Decision, chosen: TrackedObject | None, verify: str,
                              check_path: bool, start: float, alerting: bool, timing: Timing,
-                             answer: AiAnswer | None) -> bool:
+                             answer: AiAnswer | None) -> None:
         """Act on an AI answer that came before the push: a veto sends
-        nothing, otherwise one push carries the AI text. True if pushed."""
+        nothing, otherwise one push carries the AI text."""
         description = answer.description if answer else None
         push_label, push_rule = label, rule
         ai = self._judge(incident, label, chosen, verify, answer, check_path)
@@ -833,7 +840,7 @@ class NotificationEngine:
             if ai["action"] in ("suppress", "passby") or (
                     ai["action"] == "relabel" and ai.get("silent")):
                 self._ai_suppress(incident, label, objects, label_objects, ai)
-                return False
+                return
             if ai["action"] == "relabel":
                 push_label = ai["ai_label"]
                 push_rule = self.config.rule(push_label)
@@ -844,19 +851,19 @@ class NotificationEngine:
                     self.stats["suppressed"] += 1
                     self._record(incident, push_label, "suppress", redo.reason,
                                  objects=objects, ai=ai)
-                    return False
+                    return
                 decision = redo
 
         if not alerting and not self._can_update(incident):
             incident.last_suppression = "update_cap"
             self.stats["suppressed"] += 1
             self._record(incident, label, "suppress", "update_cap", objects=objects, ai=ai)
-            return False
+            return
         late = await self._allowed(incident)
         if late:
             incident.last_suppression = late
             self._record(incident, label, "suppress", late, objects=objects, ai=ai)
-            return False
+            return
         await self._retraction_sent(incident)
         thread = self._commit(incident, label, push_label, push_rule, alerting, decision,
                               label_objects, chosen, ai)
@@ -864,7 +871,6 @@ class NotificationEngine:
         await self._push(incident, label, chosen, description, passive=not alerting,
                          reason=reason, timing=timing, started=start, ai=ai,
                          **({"thread": thread.id} if thread is not None else {}))
-        return True
 
     async def _retract(self, incident: Incident, label: str, objects: list[TrackedObject],
                        label_objects: list[TrackedObject], timing: Timing, start: float, *,

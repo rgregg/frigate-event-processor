@@ -7,6 +7,7 @@ follows as a silent update, and a late veto retracts. No wait without AI.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 from frigate_event_processor.core.config import EngineConfig
@@ -336,4 +337,97 @@ def test_held_car_alerts_after_all_when_the_person_that_cancelled_it_is_vetoed()
         assert buzzes[0].message == "A red car pulls in."
         assert ("suppress", "suppressed_by_ai") in h.sink.actions()
         assert len(h.llm.calls) == 2  # the person check, then the car's own
+    run(scenario())
+
+
+async def car_then_person(h: Harness, **person_kw) -> None:
+    await h.obj(event("c1", "carport", "car", start=T0, box=CAR_BOX))
+    r1 = review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"])
+    await h.review("new", r1)
+    await h.wait(1.0)  # the car is held, still settling
+    await h.obj(event("p1", "carport", "person", start=h.now, box=PERSON_BOX, **person_kw))
+    r2 = review_data("r1", "carport", start=T0, detections=["c1", "p1"],
+                     objects=["car", "person"])
+    await h.review("update", r2, r1)
+
+
+def test_resumed_car_is_held_as_a_fresh_alert_not_a_recheck():
+    async def scenario():
+        h = held()
+        answers = [(1.0, verdict("no", "none", "Only a shadow.")),
+                   (10.0, verdict("yes", "car", "A red car pulls in."))]
+
+        async def describe(prompt, images, schema=None):
+            h.llm.calls.append((prompt, images))
+            delay, text = answers.pop(0)
+            await h.clock.sleep(delay)
+            return text
+        h.llm.describe = describe
+        await car_then_person(h)
+        await h.finish()
+        alerts = [d for d in h.sink.items if d["action"] == "push" and d["reason"] == "alert"]
+        # The person veto must not turn the car into a re-check that waits
+        # out the whole AI timeout: it alerts at its own 5 s budget...
+        assert len(alerts) == 1 and alerts[0]["timing"]["since_trigger"] == 5.0
+        assert len(h.notifier.buzzes) == 1 and h.notifier.buzzes[0].title == "Car on Carport"
+        # ...and the late AI text follows silently.
+        assert h.notifier.sent[-1].message == "A red car pulls in."
+    run(scenario())
+
+
+def test_held_car_alerts_when_the_person_that_cancelled_it_is_gated():
+    async def scenario():
+        h = held()
+        h.llm.delay = 1.0
+        h.llm.text = verdict("yes", "car", "A red car pulls in.")
+        h.config.labels["person"] = dataclasses.replace(h.config.labels["person"],
+                                                        debounce_seconds=60)
+        h.engine.debounce.record("carport", "person", T0)  # a person pushed here just now
+        await car_then_person(h)
+        await h.finish()
+        assert ("suppress", "debounce") in h.sink.actions()
+        buzzes = h.notifier.buzzes
+        assert len(buzzes) == 1 and buzzes[0].title == "Car on Carport", h.sink.actions()
+        assert buzzes[0].message == "A red car pulls in."
+    run(scenario())
+
+
+def test_escalation_between_hold_expiry_and_the_alert_keeps_the_car():
+    async def scenario():
+        h = held()
+        # The car's first call is slow (its hold runs out at 5 s), the
+        # person check vetoes in 1 s, the resumed car is approved in 1 s.
+        answers = [(10.0, verdict("yes", "car", "A red car pulls in.")),
+                   (1.0, verdict("no", "none", "Only a shadow.")),
+                   (1.0, verdict("yes", "car", "A red car pulls in."))]
+
+        async def describe(prompt, images, schema=None):
+            h.llm.calls.append((prompt, images))
+            delay, text = answers.pop(0)
+            await h.clock.sleep(delay)
+            return text
+        h.llm.describe = describe
+        orig = h.engine._retraction_sent
+        gaps = []
+
+        async def slow_retraction_sent(incident):
+            if not gaps:  # the first alert stalls just before it is committed
+                gaps.append(h.now)
+                await h.clock.sleep(1.0)
+            await orig(incident)
+        h.engine._retraction_sent = slow_retraction_sent
+        await h.obj(event("c1", "carport", "car", start=T0, box=CAR_BOX))
+        r1 = review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"])
+        await h.review("new", r1)
+        await h.wait(5.5)  # expired, the car's alert is not committed yet
+        assert gaps and h.notifier.sent == []
+        await h.obj(event("p1", "carport", "person", start=h.now, box=PERSON_BOX))
+        r2 = review_data("r1", "carport", start=T0, detections=["c1", "p1"],
+                         objects=["car", "person"])
+        await h.review("update", r2, r1)
+        await h.finish()
+        buzzes = h.notifier.buzzes
+        assert ("suppress", "suppressed_by_ai") in h.sink.actions()
+        assert len(buzzes) == 1 and buzzes[0].title == "Car on Carport", h.sink.actions()
+        assert buzzes[0].message == "A red car pulls in."
     run(scenario())
