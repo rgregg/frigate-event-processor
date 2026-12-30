@@ -109,10 +109,14 @@ engine:
   # notification silently ("Person on Front Door, then Carport"). 0 = off.
   person_thread_seconds: 120
   vehicle_labels: [car, truck, bus, motorcycle, bicycle, boat]
-  # Push first, update passively: the alert goes out at once with the label,
-  # camera and this image (the HA proxy serves it; the engine does not wait
-  # for it). Snapshot + AI text follow as one silent update on the same tag.
-  first_image: thumbnail.jpg
+  # The first alert waits up to this long for the AI (settle + snapshot + AI):
+  # in time, a veto sends nothing and an approval puts the AI text in the
+  # alert. Not back by then: the alert goes out with the label, camera and
+  # first_image, the AI result follows as a silent update, a late veto
+  # withdraws it. No wait without AI, or after 2 AI failures in a row.
+  # 0 = always alert at once.
+  alert_budget_seconds: 5
+  first_image: thumbnail.jpg     # image of an alert sent before the AI was back
   max_updates_per_incident: 6    # silent updates per incident (AI text, escalations, folds)
   # replace_then_clear: a silent "(withdrawn)" update on the tag, then
   # clear_notification (iOS may drop the clear). clear: the clear alone.
@@ -121,8 +125,9 @@ engine:
   # takes longer, the thumbnail (fetched in parallel) is used.
   frigate_timeout_seconds: 1.0
   image_timeout_seconds: 1.5     # longest wait for any image; without one, no AI text
-  # AI text arrives as a silent update after the alert, so these never delay
-  # the alert itself. On timeout/429/5xx/network error the call is retried.
+  # The first alert waits for the AI only up to alert_budget_seconds; after
+  # that the AI keeps going for the silent update. On timeout/429/5xx/network
+  # error the call is retried.
   ai_timeout_seconds: 20         # total for the AI text; then the alert keeps the snapshot, no text
   ai_attempt_timeout_seconds: 12 # one attempt
   ai_retries: 1

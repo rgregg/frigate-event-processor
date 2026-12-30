@@ -1,0 +1,280 @@
+"""The first alert waits up to alert_budget_seconds (5 s) for the AI.
+
+In time: a veto sends nothing at all, an approval sends one alert with the
+AI text. Too late: the alert goes out at 5 s with what is ready, the AI text
+follows as a silent update, and a late veto retracts. No wait without AI.
+"""
+
+from __future__ import annotations
+
+import json
+
+from frigate_event_processor.core.config import EngineConfig
+from frigate_event_processor.core.ports import DescriberError
+
+from .helpers import T0, Harness, event, review_data, run
+
+PERSON_BOX = [100.0, 100.0, 200.0, 400.0]
+CAR_BOX = [0.0, 0.0, 100.0, 100.0]
+PARKED = [500.0, 300.0, 900.0, 600.0]
+
+
+def verdict(visible: str, seen: str, description: str) -> str:
+    return json.dumps({"description": description, "label_visible": visible,
+                       "seen_label": seen, "reason": "r"})
+
+
+def held(**kw) -> Harness:
+    return Harness(EngineConfig(frigate_public_url="https://frigate.dibbleapps.com",
+                                ha_public_url="https://ha.dibbleapps.com", **kw), hold=None)
+
+
+async def person(h: Harness) -> None:
+    await h.obj(event("p1", "porch", "person", start=T0, box=PERSON_BOX))
+    await h.review("new", review_data("r1", "porch", start=T0, detections=["p1"],
+                                      objects=["person"]))
+
+
+async def car(h: Harness, box=CAR_BOX, **kw) -> None:
+    await h.obj(event("c1", "carport", "car", start=T0, box=box, **kw))
+    await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"],
+                                      objects=["car"]))
+
+
+def pushes(h: Harness) -> list[dict]:
+    return [d for d in h.sink.items if d["action"] in ("push", "update")]
+
+
+def test_default_budget_is_five_seconds():
+    assert EngineConfig().alert_budget_seconds == 5.0
+    assert EngineConfig.from_dict({"alert_budget_seconds": 0}).alert_budget_seconds == 0.0
+
+
+def test_ai_approval_in_time_sends_one_alert_with_the_ai_text():
+    async def scenario():
+        h = held()
+        h.llm.delay = 1.0
+        h.llm.text = verdict("yes", "person", "A courier walks up to the door.")
+        await person(h)
+        assert h.notifier.sent == []  # held for the AI
+        await h.wait(1.0)
+        assert [n.kind for n in h.notifier.sent] == ["alert"]
+        note = h.notifier.sent[0]
+        assert not note.passive and note.message == "A courier walks up to the door."
+        await h.finish()
+        assert [n.kind for n in h.notifier.sent] == ["alert"]  # no follow-up update
+        rec = pushes(h)[0]
+        assert rec["reason"] == "alert" and rec["timing"]["since_trigger"] == 1.0
+        assert rec["timing"]["llm_outcome"] == "ok"
+        assert h.engine.stats["alerts_held"] == 1
+    run(scenario())
+
+
+def test_car_alert_carries_the_settled_snapshot_and_text():
+    async def scenario():
+        h = held()
+        h.llm.delay = 1.0
+        h.llm.text = verdict("yes", "car", "A red car pulls in.")
+        await car(h)
+        await h.finish()
+        [note] = h.notifier.sent
+        assert note.kind == "alert" and note.message == "A red car pulls in."
+        assert "/snapshot.jpg" in note.data["image"]
+        assert pushes(h)[0]["timing"]["since_trigger"] == 3.0  # 2 s settle + 1 s AI
+    run(scenario())
+
+
+def test_ai_veto_in_time_sends_nothing():
+    async def scenario():
+        h = held()
+        h.llm.delay = 1.0
+        h.llm.text = verdict("no", "none", "Leaves blowing.")
+        await person(h)
+        await h.finish()
+        assert h.notifier.sent == []  # no alert, no withdraw, no clear
+        assert h.engine.stats["retracted"] == 0
+        assert ("suppress", "suppressed_by_ai") in h.sink.actions()
+    run(scenario())
+
+
+def test_parked_car_found_during_the_hold_sends_nothing():
+    async def scenario():
+        h = held()
+        await h.obj(event("c1", "carport", "car", start=T0, box=PARKED, kind="new"))
+        await h.review("new", review_data("r1", "carport", start=T0, detections=["c1"],
+                                          objects=["car"]))
+        await h.obj(event("c1", "carport", "car", start=T0, box=[502, 301, 899, 601],
+                          stationary=True))
+        await h.finish()
+        assert h.notifier.sent == []
+        assert h.sink.actions() == [("suppress", "stationary")]
+        assert h.llm.calls == []
+    run(scenario())
+
+
+def test_slow_ai_alerts_at_the_budget_then_updates_silently():
+    async def scenario():
+        h = held()
+        h.llm.delay = 10.0
+        h.llm.text = verdict("yes", "person", "A person waits at the door.")
+        await person(h)
+        await h.wait(4.9)
+        assert h.notifier.sent == []
+        await h.wait(0.1)
+        assert [n.kind for n in h.notifier.sent] == ["alert"]
+        assert h.notifier.sent[0].message == "Person detected on Porch."
+        await h.finish()
+        assert [n.kind for n in h.notifier.sent] == ["alert", "update"]
+        update = h.notifier.sent[1]
+        assert update.passive and update.message == "A person waits at the door."
+        assert update.tag == h.notifier.sent[0].tag
+        assert [d["timing"]["since_trigger"] for d in pushes(h)] == [5.0, 10.0]
+        assert h.engine.stats["alerts_hold_expired"] == 1
+    run(scenario())
+
+
+def test_late_veto_still_retracts():
+    async def scenario():
+        h = held()
+        h.llm.delay = 8.0
+        h.llm.text = verdict("no", "none", "Leaves blowing.")
+        await person(h)
+        await h.finish()
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear"]
+    run(scenario())
+
+
+def test_late_path_keeps_the_retry_and_20s_total():
+    async def scenario():
+        h = held()
+        h.llm.model = "m"
+        calls = []
+        orig = h.llm.describe
+
+        async def describe(prompt, images, schema=None):
+            calls.append(h.now)
+            if len(calls) == 1:
+                await h.clock.sleep(30)  # first attempt times out at 12 s
+            return await orig(prompt, images, schema)
+        h.llm.describe = describe
+        h.llm.text = verdict("yes", "person", "A person at the door.")
+        await person(h)
+        await h.finish()
+        assert [n.kind for n in h.notifier.sent] == ["alert", "update"]
+        assert calls == [T0, T0 + 12.0]
+        assert [d["timing"]["since_trigger"] for d in pushes(h)] == [5.0, 12.0]
+        assert h.notifier.sent[1].message == "A person at the door."
+    run(scenario())
+
+
+def test_failing_ai_does_not_hold_the_alert():
+    async def scenario():
+        h = held()
+        orig_calls = h.llm.calls
+
+        async def describe(prompt, images, schema=None):
+            orig_calls.append((prompt, images))
+            raise DescriberError("http_401", retryable=False)
+        h.llm.describe = describe
+        await person(h)
+        assert [n.kind for n in h.notifier.sent] == ["alert"]  # at once
+        assert h.notifier.sent[0].message == "Person detected on Porch."
+        await h.finish()
+        assert [n.kind for n in h.notifier.sent] == ["alert"]
+    run(scenario())
+
+
+def test_no_hold_when_the_ai_is_off_for_the_label():
+    async def scenario():
+        h = Harness(EngineConfig.from_dict({"labels": {"person": {"ai": False}}}), hold=None)
+        await person(h)
+        assert h.notifier.sent[0].kind == "alert" and pushes(h)[0]["timing"]["since_trigger"] == 0
+        assert h.llm.calls == []
+    run(scenario())
+
+
+def test_no_hold_without_a_describer():
+    async def scenario():
+        h = held()
+        h.engine.describer = None
+        await person(h)
+        assert h.notifier.sent[0].kind == "alert" and pushes(h)[0]["timing"]["since_trigger"] == 0
+    run(scenario())
+
+
+def test_zero_budget_alerts_at_once_as_before():
+    async def scenario():
+        h = held(alert_budget_seconds=0)
+        h.llm.delay = 1.0
+        h.llm.text = verdict("no", "none", "Leaves blowing.")
+        await person(h)
+        assert [n.kind for n in h.notifier.sent] == ["alert"]
+        await h.finish()
+        assert [n.kind for n in h.notifier.sent] == ["alert", "withdraw", "clear"]
+    run(scenario())
+
+
+def test_person_escalating_a_held_car_sends_only_the_person_alert():
+    async def scenario():
+        h = held()
+        h.llm.delay = 1.0
+        h.llm.responses = [verdict("yes", "person", "A person walks in.")]
+        h.llm.text = verdict("yes", "car", "A car.")
+        await h.obj(event("c1", "carport", "car", start=T0, box=CAR_BOX))
+        r1 = review_data("r1", "carport", start=T0, detections=["c1"], objects=["car"])
+        await h.review("new", r1)
+        await h.wait(1.0)  # car still settling, nothing sent
+        assert h.notifier.sent == []
+        await h.obj(event("p1", "carport", "person", start=h.now, box=PERSON_BOX))
+        r2 = review_data("r1", "carport", start=T0, detections=["c1", "p1"],
+                         objects=["car", "person"])
+        await h.review("update", r2, r1)
+        await h.finish()
+        buzzes = h.notifier.buzzes
+        assert len(buzzes) == 1 and buzzes[0].title.startswith("Person")
+    run(scenario())
+
+
+def test_paused_during_the_hold_sends_nothing():
+    async def scenario():
+        h = held()
+        h.llm.delay = 1.0
+        h.llm.text = verdict("yes", "person", "A person.")
+        await person(h)
+        h.home.enabled = False
+        await h.finish()
+        assert h.notifier.sent == []
+    run(scenario())
+
+
+def test_alerts_stop_waiting_while_the_ai_keeps_failing():
+    async def scenario():
+        h = held()
+        state = {"fail": True}
+        orig = h.llm.describe
+
+        async def describe(prompt, images, schema=None):
+            if state["fail"]:
+                h.llm.calls.append((prompt, images))
+                await h.clock.sleep(30)  # hangs: every attempt times out
+            return await orig(prompt, images, schema)
+        h.llm.describe = describe
+        h.llm.text = verdict("yes", "person", "A person.")
+        for i in range(4):
+            if i == 3:
+                state["fail"] = False
+            start = h.now
+            await h.obj(event(f"p{i}", "porch", "person", start=start,
+                              box=[100.0 + 300 * i, 100.0, 200.0 + 300 * i, 400.0]))
+            await h.review("new", review_data(f"r{i}", "porch", start=start,
+                                              detections=[f"p{i}"], objects=["person"]))
+            await h.review("end", review_data(f"r{i}", "porch", start=start, end=start + 1,
+                                              detections=[f"p{i}"], objects=["person"]))
+            await h.wait(400)
+        alerts = [d["timing"]["since_trigger"] for d in h.sink.items
+                  if d["action"] == "push" and d["reason"] == "alert"]
+        # Two held alerts time out at 5 s; then alerts go out at once, and a
+        # successful call resets the count.
+        assert alerts == [5.0, 5.0, 0.0, 0.0]
+        assert h.engine.ai_failures_in_a_row == 0
+    run(scenario())

@@ -15,12 +15,12 @@ it, while more cars do not:
 
 * gates, in order: global pause -> silenced key -> dedupe by identity (same
   tracked object, parked re-detection) -> debounce -> hourly throttle;
-* one alerting push per incident, sent as soon as it triggers with what is
-  ready (Frigate's label, the thumbnail). Silent updates on the same tag
-  follow: the snapshot after the label's ``settle_seconds`` (person 0,
-  others 2 s), then the AI text (image: the snapshot, the thumbnail if
-  Frigate is slow). If the AI vetoes the alert it is retracted: a silent
-  "withdrawn" update on the tag, then ``clear_notification`` on it;
+* one alerting push per incident. It waits up to ``alert_budget_seconds``
+  for the settle (person 0, others 2 s), snapshot and AI: a veto in time
+  sends nothing, an approval sends the alert with the AI text. Past the
+  budget it goes out with what is ready (Frigate's label, the thumbnail)
+  and the AI result follows as a silent update on the same tag; a late veto
+  retracts it (a silent "withdrawn" update, then ``clear_notification``);
 * a higher-priority label later in the incident updates the same
   notification silently (passive, same tag, new AI text). Only the first
   person joining an incident that alerted for a vehicle alerts again;
@@ -58,6 +58,10 @@ from .ports import (Clock, DecisionSink, Describer, DescriberError, Frigate, Hom
 from .prompts import build_prompt, clean_description
 
 logger = logging.getLogger(__name__)
+
+# After this many AI calls in a row without an answer (timeouts, errors),
+# alerts stop waiting for the AI until a call succeeds again.
+AI_FAILURES_BEFORE_NO_HOLD = 2
 
 _NO_TEXT = object()  # sentinel: the LLM call produced no answer
 
@@ -105,6 +109,17 @@ class Timing:
                 "llm_attempts": self.llm_attempts,
                 "since_trigger": round(since_trigger, 3) if since_trigger is not None else None,
                 "since_review_start": round(since_review_start, 3)}
+
+
+@dataclass
+class _Enriched:
+    """What the settle + AI step found."""
+    timing: Timing
+    objects: list[TrackedObject]
+    label_objects: list[TrackedObject]
+    chosen: TrackedObject | None
+    answer: AiAnswer | None
+    stationary: bool = False
 
 
 @dataclass
@@ -221,6 +236,7 @@ class NotificationEngine:
         self.throttle = Throttle(config.throttle)
         self.tasks: set[asyncio.Task] = set()
         self._api_misses: dict[str, float] = {}
+        self.ai_failures_in_a_row = 0  # see AI_FAILURES_BEFORE_NO_HOLD
         self.stats: dict[str, int] = {
             "pushes": 0, "updates": 0, "suppressed": 0, "llm_calls": 0,
             # AI verification: answers judged, and what they led to
@@ -528,10 +544,10 @@ class NotificationEngine:
     async def _process(self, incident: Incident, label: str) -> None:
         """Alerting push first, enrichment after; silent updates verify first.
 
-        * An alerting push goes out at once with what is ready (title from
-          Frigate's label, the object's thumbnail). Settle, snapshot and AI
-          then follow as passive updates on the same tag; an AI veto
-          retracts it (silent "withdrawn" update, then clear_notification).
+        * An alerting push waits up to ``alert_budget_seconds`` for the AI
+          (see _push_then_enrich); without an answer by then it goes out
+          with what is ready, the AI follows as a passive update on the same
+          tag, and a late veto retracts it.
         * A push that would only update an existing notification silently
           (escalation, person thread, re-check after a retraction) runs the
           AI first and is skipped if the AI vetoes it: no buzz is at stake.
@@ -617,20 +633,19 @@ class NotificationEngine:
         incident.person_pushed |= is_person
         return thread
 
-    async def _push_then_enrich(self, incident: Incident, label: str, rule: LabelRule,
-                                objects: list[TrackedObject], label_objects: list[TrackedObject],
-                                decision: Decision, chosen: TrackedObject | None,
-                                verify: str, check_path: bool, start: float) -> None:
-        # ---- 1. alert now, with what is ready
-        await self._retraction_sent(incident)
-        self._commit(incident, label, label, rule, True, decision, label_objects, chosen, None)
-        incident.description = None
-        await self._push(incident, label, chosen, None, passive=False, reason="alert",
-                         timing=Timing(llm_outcome="pending"), started=start,
-                         image=self.config.first_image)
+    def _ai_possible(self, rule: LabelRule, obj: TrackedObject | None) -> bool:
+        """Whether _describe would call the model at all."""
+        return bool(rule.ai and self.describer and self.frigate and obj is not None
+                    and getattr(self.notifier, "wants_ai", self.notifier.delivers))
 
-        # ---- 2. settle for a better snapshot, then the AI text/verdict;
-        # one silent update carries both (snapshot only if there is no AI).
+    async def _settle_and_describe(self, incident: Incident, label: str, rule: LabelRule,
+                                   objects: list[TrackedObject],
+                                   label_objects: list[TrackedObject], decision: Decision,
+                                   chosen: TrackedObject | None, verify: str,
+                                   check_path: bool, start: float) -> _Enriched:
+        """Settle for a better snapshot, then the AI text/verdict. Stops
+        early if Frigate meanwhile marks the object as parked where it was
+        first seen (a re-tracked parked car)."""
         timing = Timing()
         if rule.settle_seconds > 0:
             await self._wait_settled(incident, start + rule.settle_seconds)
@@ -638,16 +653,81 @@ class NotificationEngine:
             objects = await self._resolve_objects(incident)
             label_objects = [o for o in objects if o.matches(label)]
             chosen = select_object(objects, label, self._priority, decision.novel_ids) or chosen
-            pushed = [o for o in label_objects if o.id in incident.marked_ids]
+            pushed = [o for o in label_objects if o.id in decision.novel_ids]
             if pushed and all(self.registry.verdict(o, rule, ignore_notified=True).reason
                               == "stationary" for o in pushed):
-                # Frigate has meanwhile marked it as parked where it was first
-                # seen (a re-tracked parked car): take the alert back.
-                await self._retract(incident, label, objects, label_objects, timing, start,
-                                    reason="stationary")
-                return
+                return _Enriched(timing, objects, label_objects, chosen, None, stationary=True)
         answer = await self._describe(incident, label, rule, chosen, timing=timing,
                                       verify=verify, check_path=check_path)
+        return _Enriched(timing, objects, label_objects, chosen, answer)
+
+    async def _push_then_enrich(self, incident: Incident, label: str, rule: LabelRule,
+                                objects: list[TrackedObject], label_objects: list[TrackedObject],
+                                decision: Decision, chosen: TrackedObject | None,
+                                verify: str, check_path: bool, start: float) -> None:
+        """The first, alerting push of an incident.
+
+        With the AI on, the alert is held up to ``alert_budget_seconds`` for
+        the AI's answer: a veto then sends nothing at all, an approval sends
+        the alert with the AI text in it. Past the budget (or with no AI, or
+        ``alert_budget_seconds: 0``) the alert goes out with what is ready,
+        and the AI result follows as a silent update on the same tag; a late
+        veto retracts it.
+        """
+        held = (self.config.alert_budget_seconds > 0 and self._ai_possible(rule, chosen)
+                and self.ai_failures_in_a_row < AI_FAILURES_BEFORE_NO_HOLD)
+        enrich = asyncio.ensure_future(self._settle_and_describe(
+            incident, label, rule, objects, label_objects, decision, chosen, verify,
+            check_path, start))
+        try:
+            if held:
+                await self._wait_any([enrich], start + self.config.alert_budget_seconds
+                                     - self.clock.now())
+            if held and enrich.done():
+                # ---- the AI answered within the budget: one push, or none
+                result = enrich.result()
+                self.stats["alerts_held"] = self.stats.get("alerts_held", 0) + 1
+                if result.stationary:
+                    incident.last_suppression = "stationary"
+                    self.stats["suppressed"] += 1
+                    self._record(incident, label, "suppress", "stationary",
+                                 objects=result.objects,
+                                 timing=result.timing.as_dict(self._since_review_start(incident),
+                                                              self.clock.now() - start))
+                    return
+                await self._push_verified(incident, label, rule, result.objects,
+                                          result.label_objects, decision, result.chosen,
+                                          verify, check_path, start, True, result.timing,
+                                          result.answer)
+                return
+            if held:
+                self.stats["alerts_hold_expired"] = self.stats.get("alerts_hold_expired", 0) + 1
+                logger.info("AI not back within %.1fs for incident %s; alerting without it",
+                            self.config.alert_budget_seconds, incident.id)
+            # ---- 1. alert now, with what is ready
+            await self._retraction_sent(incident)
+            self._commit(incident, label, label, rule, True, decision, label_objects, chosen,
+                         None)
+            incident.description = None
+            await self._push(incident, label, chosen, None, passive=False, reason="alert",
+                             timing=Timing(llm_outcome="pending"), started=start,
+                             image=self.config.first_image)
+            result = await enrich
+        finally:
+            if not enrich.done():
+                enrich.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await enrich
+
+        # ---- 2. the settled snapshot and the AI text/verdict arrive late:
+        # one silent update carries both (snapshot only if there is no AI).
+        timing, objects, label_objects, chosen = (result.timing, result.objects,
+                                                  result.label_objects, result.chosen)
+        if result.stationary:
+            await self._retract(incident, label, objects, label_objects, timing, start,
+                                reason="stationary")
+            return
+        answer = result.answer
         ai = self._judge(incident, label, chosen, verify, answer, check_path)
         if await self._allowed(incident):
             return  # paused/silenced meanwhile: leave the notification alone
@@ -691,8 +771,17 @@ class NotificationEngine:
             timing.wait = self.clock.now() - start
         answer = await self._describe(incident, label, rule, chosen, timing=timing,
                                       verify=verify, check_path=check_path)
-        description = answer.description if answer else None
+        await self._push_verified(incident, label, rule, objects, label_objects, decision,
+                                  chosen, verify, check_path, start, alerting, timing, answer)
 
+    async def _push_verified(self, incident: Incident, label: str, rule: LabelRule,
+                             objects: list[TrackedObject], label_objects: list[TrackedObject],
+                             decision: Decision, chosen: TrackedObject | None, verify: str,
+                             check_path: bool, start: float, alerting: bool, timing: Timing,
+                             answer: AiAnswer | None) -> None:
+        """Act on an AI answer that came before the push: a veto sends
+        nothing, otherwise one push carries the AI text."""
+        description = answer.description if answer else None
         push_label, push_rule = label, rule
         ai = self._judge(incident, label, chosen, verify, answer, check_path)
         if ai is not None and ai.get("applied"):
@@ -1115,7 +1204,9 @@ class NotificationEngine:
             try:
                 call = (self.describer.describe(prompt, [image], schema=schema) if schema
                         else self.describer.describe(prompt, [image]))
-                return await self._timed(call, limit)
+                text = await self._timed(call, limit)
+                self.ai_failures_in_a_row = 0
+                return text
             except asyncio.TimeoutError:
                 kind, retryable, detail = "timeout", True, f"attempt_limit={limit:.1f}s"
                 backoff = 0.0
@@ -1142,6 +1233,7 @@ class NotificationEngine:
             # Counted once per call that produced no text, not per attempt.
             stat = "llm_timeouts" if kind == "timeout" else "llm_errors"
             self.stats[stat] = self.stats.get(stat, 0) + 1
+            self.ai_failures_in_a_row += 1
             self._log_no_text(object_id, kind, attempt, elapsed, detail)
             return _NO_TEXT
 

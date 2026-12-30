@@ -209,9 +209,14 @@ class EngineConfig:
     # Reviews in the same group that start while an incident is open (or
     # within this many seconds after it ended) merge into it.
     merge_window_seconds: float = 30.0
-    # An alert goes out as soon as it triggers; snapshot and AI text follow
-    # as silent updates, so waiting longer for the AI never delays the alert.
-    # Total time for the AI text, all attempts included.
+    # The first alert of an incident waits up to this long for the AI (settle
+    # included): an AI veto in time means nothing is sent, an approval puts
+    # the AI text in the alert. Past it, the alert goes out with what is
+    # ready and the AI result follows as a silent update (a late veto
+    # retracts). 0: always alert at once. No wait when the AI is off.
+    alert_budget_seconds: float = 5.0
+    # Total time for the AI text, all attempts included (the late update
+    # path keeps waiting up to this long).
     ai_timeout_seconds: float = 20.0
     # One attempt is abandoned after this long (capped by what is left of
     # ai_timeout_seconds). A timeout, HTTP 429/5xx or network error is tried
@@ -332,6 +337,7 @@ class EngineConfig:
         if raw.get("vehicle_labels") is not None:
             cfg.vehicle_labels = tuple(normalize_label(x) for x in raw["vehicle_labels"])
         for name in ("merge_window_seconds", "ai_timeout_seconds", "max_updates_per_incident",
+                     "alert_budget_seconds",
                      "ai_attempt_timeout_seconds", "ai_retries", "ai_min_retry_seconds",
                      "first_image", "silence_minutes",
                      "person_alerts_after_vehicle", "person_thread_seconds",

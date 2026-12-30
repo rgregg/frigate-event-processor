@@ -8,15 +8,18 @@ real-world event**: the right picture plus an AI description, delivered through
 Home Assistant (`ticker.notify` by default). It replaces the "Frigate: Mobile
 Alert Notifications" HA automation.
 
-- Push first, update passively. The alert goes out the moment the engine
-  decides to notify, with what is ready: Frigate's label and camera in the
-  title and the object's thumbnail (`first_image`). No settle or AI wait
-  comes before it. The snapshot and the AI text then follow as one silent
-  update on the same tag (passive, no sound). For a person that starts at
-  once; other labels first settle about 2 s (`settle_seconds`, less if the
-  review ends) so Frigate can find a better snapshot. If the AI says the
-  object is not there (or a car is only passing on the street), the alert
-  is cleared from the phone.
+- Hold the first alert briefly for the AI. The first alert of an incident
+  waits up to `alert_budget_seconds` (5 s) for the AI: settle (person 0 s,
+  others about 2 s, `settle_seconds`, less if the review ends), snapshot, AI
+  call. If the AI answers in time, a veto (object not there, car only passing
+  on the street, parked car) sends nothing at all, and an approval sends one
+  alert with the snapshot and the AI text in it. If the AI is not back by
+  5 s, the alert goes out with what is ready (Frigate's label and camera,
+  the thumbnail, `first_image`), the AI text follows as a silent update on
+  the same tag (passive, no sound), and a late veto withdraws it (see
+  Retraction). No wait when the label has no AI, there is no LLM, or the AI
+  failed twice in a row (until a call succeeds again);
+  `alert_budget_seconds: 0` always alerts at once.
 - Right picture. The image is the tracked object that matches the trigger
   label, preferring new (not parked or already-notified) objects, then the most
   recently started one. Frigate's `detections` list is not in time order, so
@@ -41,11 +44,14 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
                                              │
             gates: paused? silenced? duplicate / parked? debounce? throttle?
                                              │
-           first push of the incident ─► ALERT at once (label + camera, thumbnail)
-              └─ settle (person 0, others 2 s) ─► snapshot ─► AI
+           first push of the incident ─► settle (person 0, others 2 s) ─► snapshot ─► AI
+              ├─ AI back within 5 s (alert_budget_seconds):
+              │     ├─ confirmed / unsure / relabel ─► ALERT with snapshot + AI text
+              │     └─ not there / street pass-by / still parked ─► nothing sent
+              └─ not back by 5 s ─► ALERT now (label + camera, thumbnail), then when it is:
                     ├─ confirmed / unsure ─► silent update: snapshot + AI text
                     ├─ relabel ─► silent update with the new title
-                    └─ not there / street pass-by / still parked ─► clear the alert
+                    └─ not there / street pass-by / still parked ─► withdraw + clear
            higher label later in the incident ─► AI first, then silent update, same tag
              (except the first person after a vehicle alert: alerts at once)
            later review/camera in the same incident ─► silent refresh, same tag
@@ -78,25 +84,26 @@ frigate/reviews ─► incident per camera group ─► trigger label (highest p
 - **Movement.** Inside an incident that already pushed, an object moving never
   re-alerts. A parked object that drives off later shows up in a new review,
   which is a new incident and alerts when the object has left its parked spot.
-- **Slow Frigate.** A slow Frigate never delays the alert: it carries the
-  HA proxy's thumbnail URL, which the phone loads itself. For the AI, the
+- **Slow Frigate.** A slow Frigate delays the alert by at most
+  `alert_budget_seconds`: past that it goes out with the HA proxy's
+  thumbnail URL, which the phone loads itself. For the AI, the
   snapshot gets `frigate_timeout_seconds` (1 s); the thumbnail is fetched in
   parallel, and the first image available within `image_timeout_seconds`
   (1.5 s) goes to the AI, which has `ai_timeout_seconds` (20 s in total). One
   attempt gets `ai_attempt_timeout_seconds` (12 s); a timeout, HTTP 429/5xx or
   network error is retried once (`ai_retries`) if at least
   `ai_min_retry_seconds` (3 s) are left. A clean answer, even "no", is never
-  retried. The alert is already on the phone, so this only delays the silent
-  AI update. Every missing description is logged at WARNING with its kind
+  retried. The first alert waits for this only up to
+  `alert_budget_seconds`; after that it goes out and the retry only delays
+  the silent AI update. Every missing description is logged at WARNING with its kind
   (`timeout`, `http_503`, `connection`, `parse_error`, `no_image`, ...), the
   attempt, the elapsed time and the model.
   `timing.image_source` and the `image_thumbnail` counter show when the
   fallback happened.
 - **Parked after all.** If every object the alert was for turns out to be a
   parked one once the settle is over (Frigate marks it stationary), the
-  alert is cleared and the object is not used up. Before push-first this was
-  caught before the push; now a re-tracked parked car without parked-spot
-  memory can buzz and then disappear about 2 s later.
+  alert is not sent (or, if it already went out after the hold, cleared)
+  and the object is not used up.
 - **Late arrivals.** A review or camera that joins the incident after its push
   (while it is still open, or within the 30 s merge window after it ended)
   refreshes the same notification silently. The refresh keeps the tag, is

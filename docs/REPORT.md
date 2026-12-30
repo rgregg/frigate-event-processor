@@ -131,6 +131,21 @@ turned off if Explore search really is unused.
   into the prompt ("the carport, the covered parking area beside the
   house"), with an instruction not to name places that are not in view.
 
+### Hold the first alert up to 5 s for the AI (2026-12-29)
+
+At the cabin, alerts the AI rejected still showed "(withdrawn)": the clear
+went out 0.2 s after the withdrawal (Dec 28, 22:06 and 23:45), and iOS
+dropped it, as it may with any background push. So the first alert now
+waits up to `alert_budget_seconds` (5 s, the old key, which had been
+ignored since push-first) for the settle, snapshot and AI. An answer in
+time decides: a veto sends nothing (no alert, withdrawal or clear), an
+approval sends one alert with the AI text. Without an answer by 5 s the
+push-first flow below takes over: alert now, silent update later, and a
+late veto withdraws and clears. There is no wait when the AI is off for the
+label, there is no LLM, or the last 2 AI calls failed (it resumes after a
+success), so a broken AI costs at most two 5 s delays. The late update keeps
+the 20 s total and the retry.
+
 ### Push first, update passively (2026-12-09)
 
 Ryan wants the buzz as soon as Frigate says something is there; the AI is
