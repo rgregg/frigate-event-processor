@@ -142,9 +142,12 @@ time decides: a veto sends nothing (no alert, withdrawal or clear), an
 approval sends one alert with the AI text. Without an answer by 5 s the
 push-first flow below takes over: alert now, silent update later, and a
 late veto withdraws and clears. There is no wait when the AI is off for the
-label, there is no LLM, or the last 2 AI calls failed (it resumes after a
-success), so a broken AI costs at most two 5 s delays. The late update keeps
-the 20 s total and the retry.
+label, there is no LLM, or the AI failed twice in a row (an expired hold, a
+failed call and an unparsable answer each count; a usable answer resets it),
+so a broken or hung AI costs at most two 5 s delays. The late update keeps
+the 20 s total and the retry. A person arriving during a held car's wait
+takes over the incident; if the person is then vetoed or gated and nothing
+was sent, the car gets its turn as a fresh held alert instead of being lost.
 
 ### Push first, update passively (2026-12-09)
 
